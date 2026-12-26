@@ -15,7 +15,8 @@ async function main() {
     console.log("Initiating Genesis Sequence for Cloud Database...");
 
     // 1. Hash your master password
-    const rawPassword = "secure_password_2026"; 
+    const rawPassword = process.env.SEED_PASSWORD;
+    if (!rawPassword) throw new Error('Set SEED_PASSWORD first');
     const hashedPassword = await bcrypt.hash(rawPassword, 10);
 
     // 2. Inject the Executive Technical Director into the database

@@ -16,11 +16,64 @@ const prisma = new PrismaClient({ adapter });
 
 const app = express();
 const PORT = process.env.PORT || 5000;
-const JWT_SECRET = process.env.JWT_SECRET || 'napstertec_master_key_998877';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) throw new Error('JWT_SECRET is not set');
 
 // --- SYSTEM MIDDLEWARE ---
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '50kb' }));
+app.set('trust proxy', 1);
+
+// Verifies the token against the live user record
+const requireRole = (allow) => async (req, res, next) => {
+    let id;
+    try { id = jwt.verify((req.headers.authorization || '').split(' ')[1], JWT_SECRET).userId; }
+    catch { return res.status(401).json({ error: 'Unauthorized access' }); }
+    try {
+        const user = await prisma.user.findUnique({ where: { id }, select: { role: true, isActive: true } });
+        if (!user || !user.isActive || !allow(user.role)) return res.status(403).json({ error: 'Insufficient clearance.' });
+        next();
+    } catch { res.status(500).json({ error: 'Internal server error' }); }
+};
+app.use(['/api/leads', '/api/projects', '/api/clients', '/clients'], requireRole(r => r !== 'CLIENT'));
+
+// --- PUBLIC PORTFOLIO ---
+const director = requireRole(r => r === 'EXECUTIVE_TECHNICAL_DIRECTOR');
+const webUrl = v => (/^https?:\/\//i.test(v || '') ? String(v).trim() : null);
+const toItem = b => ({
+    title: String(b.title || '').trim(), summary: String(b.summary || '').trim(),
+    metric: String(b.metric || '').trim() || null,
+    techStack: Array.isArray(b.techStack) ? b.techStack.map(String).filter(Boolean) : [],
+    imageUrl: webUrl(b.imageUrl), liveUrl: webUrl(b.liveUrl), published: Boolean(b.published)
+});
+const run = fn => async (req, res) => {
+    try { await fn(req, res); }
+    catch (err) { console.error('[BACKEND]', err.message); res.status(500).json({ error: 'Request failed.' }); }
+};
+const newest = { orderBy: { createdAt: 'desc' } };
+app.get('/api/portfolio', run(async (req, res) => res.json(await prisma.portfolioItem.findMany({ where: { published: true }, ...newest }))));
+app.get('/api/portfolio/all', director, run(async (req, res) => res.json(await prisma.portfolioItem.findMany(newest))));
+const save = write => run(async (req, res) => {
+    const data = toItem(req.body);
+    if (!data.title || !data.summary) return res.status(400).json({ error: 'Title and summary are required.' });
+    res.json(await write(data, req.params.id));
+});
+app.post('/api/portfolio', director, save(data => prisma.portfolioItem.create({ data })));
+app.patch('/api/portfolio/:id', director, save((data, id) => prisma.portfolioItem.update({ where: { id }, data })));
+app.delete('/api/portfolio/:id', director, run(async (req, res) => { await prisma.portfolioItem.delete({ where: { id: req.params.id } }); res.json({ success: true }); }));
+
+// --- PUBLIC ENQUIRIES (saved as CRM leads) ---
+const hits = new Map();
+app.post('/api/contact', run(async (req, res) => {
+    const [name, email, projectType, message] = ['name', 'email', 'projectType', 'message'].map(k => String(req.body[k] || '').trim().slice(0, 4000));
+    if (!name || !/^\S+@\S+\.\S+$/.test(email) || !message) return res.status(400).json({ error: 'Name, a valid email and a message are required.' });
+    // Keyed by email: behind the Vercel rewrite, visitor IPs are not reliable
+    const recent = (hits.get(email) || []).filter(t => Date.now() - t < 3600000);
+    if (recent.length >= 3) return res.status(429).json({ error: 'Too many messages. Try again later.' });
+    hits.set(email, [...recent, Date.now()]);
+    await prisma.lead.create({ data: { companyName: name, contactPerson: name, email, meetingNotes: `${projectType}\n\n${message}` } });
+    res.json({ success: true });
+}));
 
 // ==========================================
 // --- MODULE 1: AUTHENTICATION & SECURITY ---
@@ -74,7 +127,7 @@ app.get('/api/auth/me', async (req, res) => {
 app.get('/api/public/team', async (req, res) => {
     try {
         const team = await prisma.user.findMany({
-            where: { isActive: true },
+            where: { isActive: true, role: { not: 'CLIENT' } },
             select: { id: true, fullName: true, role: true, bio: true, profileImage: true },
             orderBy: { createdAt: 'asc' }
         });
