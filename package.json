@@ -18,9 +18,7 @@
     "express": "^4.19.2",
     "helmet": "^7.1.0",
     "jsonwebtoken": "^9.0.3",
-    "pg": "^8.21.0"
-  },
-  "devDependencies": {
+    "pg": "^8.21.0",
     "prisma": "^7.8.0"
   }
 }
