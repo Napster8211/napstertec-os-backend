@@ -67,6 +67,7 @@ model User {
 
   // Relations
   assignedLeads  Lead[]
+  leadActivities LeadActivity[]
   projects       Project[]  @relation("ProjectTeam")
   tickets        Ticket[]
   auditLogs      AuditLog[]
@@ -83,6 +84,12 @@ model Lead {
   contactPerson  String
   email          String
   phone          String?
+  projectType    String?
+  inquiryMessage String?     @db.Text
+  preferredContact String?
+  budgetRange    String?
+  timeline       String?
+  source         String      @default("MANUAL")
   status         LeadStatus @default(NEW_LEAD)
   
   meetingNotes   String?    @db.Text
@@ -95,9 +102,23 @@ model Lead {
   // Assigned Team Member
   assignedToId   String?
   assignedTo     User?      @relation(fields: [assignedToId], references: [id])
+  activities     LeadActivity[]
   
   // THE BRIDGE: Connects a won lead to its active project
   project        Project?
+}
+
+model LeadActivity {
+  id        String   @id @default(uuid())
+  type      String
+  content   String   @db.Text
+  createdAt DateTime @default(now())
+
+  leadId    String
+  lead      Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id])
 }
 
 model Project {

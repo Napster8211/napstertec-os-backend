@@ -4,6 +4,7 @@
   "description": "Custom API engine for NapsterTec Group",
   "main": "server.js",
   "scripts": {
+    "test": "node --test",
     "start": "node server.js"
   },
   "dependencies": {

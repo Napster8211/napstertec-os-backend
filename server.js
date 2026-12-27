@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
+const { normalizeContactPayload, validateContactPayload } = require('./lib/contactLead');
 
 // --- PRISMA 7 CLOUD ADAPTER SETUP ---
 const { Pool } = require('pg');
@@ -20,7 +21,18 @@ const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) throw new Error('JWT_SECRET is not set');
 
 // --- SYSTEM MIDDLEWARE ---
-app.use(cors());
+const allowedOrigins = new Set([
+    'https://napstertecgroup.vercel.app',
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+    ...(process.env.FRONTEND_ORIGIN || '').split(',').map(origin => origin.trim()).filter(Boolean)
+]);
+app.use(cors({
+    origin: (origin, callback) => {
+        if (!origin || allowedOrigins.has(origin)) return callback(null, true);
+        return callback(new Error('Origin not allowed by CORS'));
+    }
+}));
 app.use(express.json({ limit: '50kb' }));
 app.set('trust proxy', 1);
 
@@ -50,6 +62,19 @@ const run = fn => async (req, res) => {
     try { await fn(req, res); }
     catch (err) { console.error('[BACKEND]', err.message); res.status(500).json({ error: 'Request failed.' }); }
 };
+const notifyNewLead = async lead => {
+    const webhookUrl = process.env.NEW_LEAD_WEBHOOK_URL;
+    if (!webhookUrl) return;
+    try {
+        await fetch(webhookUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ event: 'NEW_LEAD', lead })
+        });
+    } catch (err) {
+        console.error('[BACKEND] New lead notification failed:', err.message);
+    }
+};
 const newest = { orderBy: { createdAt: 'desc' } };
 app.get('/api/portfolio', run(async (req, res) => res.json(await prisma.portfolioItem.findMany({ where: { published: true }, ...newest }))));
 app.get('/api/portfolio/all', director, run(async (req, res) => res.json(await prisma.portfolioItem.findMany(newest))));
@@ -65,14 +90,31 @@ app.delete('/api/portfolio/:id', director, run(async (req, res) => { await prism
 // --- PUBLIC ENQUIRIES (saved as CRM leads) ---
 const hits = new Map();
 app.post('/api/contact', run(async (req, res) => {
-    const [name, email, projectType, message] = ['name', 'email', 'projectType', 'message'].map(k => String(req.body[k] || '').trim().slice(0, 4000));
-    if (!name || !/^\S+@\S+\.\S+$/.test(email) || !message) return res.status(400).json({ error: 'Name, a valid email and a message are required.' });
+    const { name, company, email, phone, projectType, preferredContact, budgetRange, timeline, message } = normalizeContactPayload(req.body);
+    const validationError = validateContactPayload({ name, email, projectType, message });
+    if (validationError) return res.status(400).json({ error: validationError });
     // Keyed by email: behind the Vercel rewrite, visitor IPs are not reliable
     const recent = (hits.get(email) || []).filter(t => Date.now() - t < 3600000);
     if (recent.length >= 3) return res.status(429).json({ error: 'Too many messages. Try again later.' });
     hits.set(email, [...recent, Date.now()]);
-    await prisma.lead.create({ data: { companyName: name, contactPerson: name, email, meetingNotes: `${projectType}\n\n${message}` } });
-    res.json({ success: true });
+    const lead = await prisma.lead.create({
+        data: {
+            companyName: company || name,
+            contactPerson: name,
+            email,
+            phone: phone || null,
+            projectType,
+            inquiryMessage: message,
+            preferredContact,
+            budgetRange,
+            timeline,
+            source: 'WEBSITE_CONTACT_FORM',
+            meetingNotes: `${projectType}\n\n${message}`,
+            activities: { create: { type: 'INBOUND_INQUIRY', content: message } }
+        }
+    });
+    await notifyNewLead({ id: lead.id, name, company, email, phone, projectType, preferredContact, budgetRange, timeline, message, source: 'WEBSITE_CONTACT_FORM' });
+    res.json({ success: true, leadId: lead.id });
 }));
 
 // ==========================================
@@ -260,7 +302,10 @@ app.get('/api/leads', async (req, res) => {
         jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
         const leads = await prisma.lead.findMany({
             orderBy: { updatedAt: 'desc' },
-            include: { assignedTo: { select: { fullName: true } } } 
+            include: {
+                assignedTo: { select: { fullName: true } },
+                activities: { orderBy: { createdAt: 'desc' }, take: 25, include: { user: { select: { fullName: true } } } }
+            }
         });
         res.json({ success: true, leads });
     } catch (err) {
@@ -279,7 +324,7 @@ app.post('/api/leads', async (req, res) => {
         if (!companyName || !email) return res.status(400).json({ error: "Company Name and Email are required." });
 
         const newLead = await prisma.lead.create({
-            data: { companyName, contactPerson, email, phone, status: 'NEW_LEAD' }
+            data: { companyName, contactPerson, email, phone, status: 'NEW_LEAD', source: 'MANUAL' }
         });
         res.json({ success: true, lead: newLead });
     } catch (err) {
@@ -293,18 +338,85 @@ app.patch('/api/leads/:id', async (req, res) => {
     if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
 
     try {
-        jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+        const actor = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
         const { id } = req.params;
-        const { status } = req.body;
+        const { status, meetingNotes, projectType, inquiryMessage, preferredContact, budgetRange, timeline, nextFollowUp, assignedToId, proposalLink } = req.body;
+        const data = {};
+
+        if (status) data.status = status;
+        if (typeof meetingNotes === 'string') data.meetingNotes = meetingNotes.slice(0, 4000);
+        if (typeof projectType === 'string') data.projectType = projectType.slice(0, 200);
+        if (typeof inquiryMessage === 'string') data.inquiryMessage = inquiryMessage.slice(0, 4000);
+        if (typeof preferredContact === 'string') data.preferredContact = preferredContact.slice(0, 100);
+        if (typeof budgetRange === 'string') data.budgetRange = budgetRange.slice(0, 100);
+        if (typeof timeline === 'string') data.timeline = timeline.slice(0, 100);
+        if (typeof nextFollowUp === 'string' && nextFollowUp) data.nextFollowUp = new Date(nextFollowUp);
+        if (nextFollowUp === null) data.nextFollowUp = null;
+        if (typeof assignedToId === 'string' && assignedToId) data.assignedToId = assignedToId;
+        if (assignedToId === null) data.assignedToId = null;
+        if (typeof proposalLink === 'string') data.proposalLink = proposalLink.slice(0, 1000) || null;
+
+        if (Object.keys(data).length === 0) {
+            return res.status(400).json({ error: "At least one lead field is required." });
+        }
 
         const updatedLead = await prisma.lead.update({
             where: { id },
-            data: { status }
+            data
         });
+        if (status) {
+            await prisma.leadActivity.create({
+                data: { leadId: id, userId: actor.userId, type: 'STAGE_CHANGED', content: `Lead moved to ${status}.` }
+            });
+        }
         res.json({ success: true, lead: updatedLead });
     } catch (err) {
         console.error("[BACKEND] ❌ CRM Update Error:", err.message);
         res.status(500).json({ error: "Failed to update lead status." });
+    }
+});
+
+app.post('/api/leads/:id/activities', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized access' });
+
+    try {
+        const actor = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+        const content = String(req.body.content || '').trim().slice(0, 4000);
+        const type = String(req.body.type || 'NOTE').trim().slice(0, 50);
+        if (!content) return res.status(400).json({ error: 'Activity content is required.' });
+
+        const activity = await prisma.leadActivity.create({
+            data: { leadId: req.params.id, userId: actor.userId, type, content },
+            include: { user: { select: { fullName: true } } }
+        });
+        res.json({ success: true, activity });
+    } catch (err) {
+        console.error('[BACKEND] ❌ Lead Activity Error:', err.message);
+        res.status(500).json({ error: 'Failed to add lead activity.' });
+    }
+});
+
+// --- SECURITY AUDIT LEDGER ---
+app.get('/api/audit', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized access' });
+
+    try {
+        const token = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+        if (token.role !== 'EXECUTIVE_TECHNICAL_DIRECTOR') {
+            return res.status(403).json({ error: 'Insufficient clearance.' });
+        }
+
+        const logs = await prisma.auditLog.findMany({
+            orderBy: { timestamp: 'desc' },
+            take: 100,
+            include: { user: { select: { fullName: true, email: true, role: true } } }
+        });
+        res.json({ success: true, logs });
+    } catch (err) {
+        console.error('[BACKEND] ❌ Audit Ledger Error:', err.message);
+        res.status(500).json({ error: 'Failed to retrieve audit logs.' });
     }
 });
 
