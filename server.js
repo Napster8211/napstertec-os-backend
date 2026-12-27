@@ -20,6 +20,44 @@ const PORT = process.env.PORT || 5000;
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) throw new Error('JWT_SECRET is not set');
 
+// Render's free tier does not provide Shell access, so keep the small schema
+// extension required by the CRM safe to apply during every service startup.
+const ensureLeadSchema = async () => {
+    await pool.query(`
+        ALTER TABLE "Lead"
+            ADD COLUMN IF NOT EXISTS "projectType" TEXT,
+            ADD COLUMN IF NOT EXISTS "inquiryMessage" TEXT,
+            ADD COLUMN IF NOT EXISTS "preferredContact" TEXT,
+            ADD COLUMN IF NOT EXISTS "budgetRange" TEXT,
+            ADD COLUMN IF NOT EXISTS "timeline" TEXT,
+            ADD COLUMN IF NOT EXISTS "source" TEXT NOT NULL DEFAULT 'MANUAL';
+
+        CREATE TABLE IF NOT EXISTS "LeadActivity" (
+            "id" TEXT NOT NULL,
+            "type" TEXT NOT NULL,
+            "content" TEXT NOT NULL,
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "leadId" TEXT NOT NULL,
+            "userId" TEXT,
+            CONSTRAINT "LeadActivity_pkey" PRIMARY KEY ("id")
+        );
+
+        CREATE INDEX IF NOT EXISTS "LeadActivity_leadId_createdAt_idx"
+            ON "LeadActivity"("leadId", "createdAt");
+
+        DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LeadActivity_leadId_fkey') THEN
+                ALTER TABLE "LeadActivity" ADD CONSTRAINT "LeadActivity_leadId_fkey"
+                    FOREIGN KEY ("leadId") REFERENCES "Lead"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LeadActivity_userId_fkey') THEN
+                ALTER TABLE "LeadActivity" ADD CONSTRAINT "LeadActivity_userId_fkey"
+                    FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+        END $$;
+    `);
+};
+
 // --- SYSTEM MIDDLEWARE ---
 const allowedOrigins = new Set([
     'https://napstertecgroup.vercel.app',
@@ -694,6 +732,11 @@ app.get('/clients', async (req, res) => {
 });
 
 // --- SERVER INITIALIZATION ---
-app.listen(PORT, () => {
-    console.log(`[SYSTEM] 🚀 NapsterTec OS Backend Online. Port: ${PORT}`);
-});
+ensureLeadSchema()
+    .then(() => app.listen(PORT, () => {
+        console.log(`[SYSTEM] 🚀 NapsterTec OS Backend Online. Port: ${PORT}`);
+    }))
+    .catch(err => {
+        console.error('[BACKEND] Schema bootstrap failed:', err.message);
+        process.exit(1);
+    });
