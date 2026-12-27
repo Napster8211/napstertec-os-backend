@@ -1,0 +1,3 @@
+-- Baseline marker for the pre-existing production schema.
+-- The production database was created before Prisma Migrate was introduced.
+-- This migration is intentionally empty; the next migration applies the new lead fields and activity table.
