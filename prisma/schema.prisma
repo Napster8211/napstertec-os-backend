@@ -62,7 +62,7 @@ model User {
   role           SystemRole @default(ENGINEER)
   
   // RBAC Array: Granular system permissions stored as strings
-  permissions    String[]
+  permissions    String[]   
   
   profileImage   String?
   bio            String?    @db.Text
