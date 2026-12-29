@@ -168,7 +168,7 @@ app.use(cors({
         return callback(new Error('Origin not allowed by CORS'));
     }
 }));
-// Client document uploads carry a base64 data URL (up to 6 MB decoded).
+// Client document uploads carry a base64 data URL (up to 5 MB decoded).
 app.use('/api/client/documents', express.json({ limit: '8mb' }));
 // Team profile photos carry a base64 data URL (up to 2 MB decoded).
 app.use('/api/team', express.json({ limit: '4mb' }));
