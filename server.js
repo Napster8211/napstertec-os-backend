@@ -21,6 +21,8 @@ const {
     parseDataUrl,
     isHttpUrl
 } = require('./lib/clientPortal');
+const { permissionsFor, isValidRole } = require('./lib/roles');
+const { createAuth } = require('./lib/auth');
 
 // --- PRISMA 7 CLOUD ADAPTER SETUP ---
 const { Pool } = require('pg');
@@ -42,6 +44,11 @@ if (!JWT_SECRET) throw new Error('JWT_SECRET is not set');
 const ensureLeadSchema = async () => {
     // ADD VALUE cannot share a transaction with other statements on older Postgres.
     await pool.query(`ALTER TYPE "LeadStatus" ADD VALUE IF NOT EXISTS 'DISCOVERY_CALL';`);
+    await pool.query(`ALTER TYPE "SystemRole" ADD VALUE IF NOT EXISTS 'FOUNDER_CEO';`);
+    await pool.query(`ALTER TYPE "SystemRole" ADD VALUE IF NOT EXISTS 'FOUNDER_CTO';`);
+    await pool.query(`ALTER TYPE "SystemRole" ADD VALUE IF NOT EXISTS 'FOUNDER_COO';`);
+    await pool.query(`ALTER TYPE "SystemRole" ADD VALUE IF NOT EXISTS 'FOUNDER_CFO';`);
+    await pool.query(`ALTER TYPE "SystemRole" ADD VALUE IF NOT EXISTS 'FOUNDER_CCO';`);
 
     await pool.query(`
         ALTER TABLE "Lead"
@@ -161,29 +168,18 @@ app.use(cors({
         return callback(new Error('Origin not allowed by CORS'));
     }
 }));
-// Client document uploads carry a base64 data URL (up to 5 MB decoded).
+// Client document uploads carry a base64 data URL (up to 6 MB decoded).
 app.use('/api/client/documents', express.json({ limit: '8mb' }));
 // Team profile photos carry a base64 data URL (up to 2 MB decoded).
 app.use('/api/team', express.json({ limit: '4mb' }));
 app.use(express.json({ limit: '50kb' }));
 app.set('trust proxy', 1);
 
-// Verifies the token against the live user record
-const requireRole = (allow) => async (req, res, next) => {
-    let id;
-    try { id = jwt.verify((req.headers.authorization || '').split(' ')[1], JWT_SECRET).userId; }
-    catch { return res.status(401).json({ error: 'Unauthorized access' }); }
-    try {
-        const user = await prisma.user.findUnique({ where: { id }, select: { id: true, role: true, isActive: true } });
-        if (!user || !user.isActive || !allow(user.role)) return res.status(403).json({ error: 'Insufficient clearance.' });
-        req.user = user;
-        next();
-    } catch { res.status(500).json({ error: 'Internal server error' }); }
-};
-app.use(['/api/leads', '/api/projects', '/api/clients', '/clients'], requireRole(r => r !== 'CLIENT'));
+// Auth middleware: verifies the JWT, then loads the live user from Postgres.
+const { requireAuth, requirePermission, requireClient } = createAuth(prisma, JWT_SECRET);
 
 // --- PUBLIC PORTFOLIO ---
-const director = requireRole(r => r === 'EXECUTIVE_TECHNICAL_DIRECTOR');
+const director = requirePermission('manage_portfolio');
 const webUrl = v => (/^https?:\/\//i.test(v || '') ? String(v).trim() : null);
 const toItem = b => ({
     title: String(b.title || '').trim(), summary: String(b.summary || '').trim(),
@@ -309,24 +305,9 @@ app.post('/api/auth/login', async (req, res) => {
     }
 });
 
-app.get('/api/auth/me', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
-    try {
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        
-        const user = await prisma.user.findUnique({
-            where: { id: decoded.userId },
-            select: { id: true, fullName: true, email: true, role: true, permissions: true }
-        });
-
-        if (!user) return res.status(404).json({ error: "User not found" });
-        res.json({ success: true, user });
-    } catch (err) {
-        res.status(401).json({ error: "Invalid or expired token" });
-    }
+app.get('/api/auth/me', requireAuth, (req, res) => {
+    const { id, fullName, email, role, permissions, isActive } = req.user;
+    res.json({ success: true, user: { id, fullName, email, role, permissions, isActive } });
 });
 
 // ==========================================
@@ -377,18 +358,8 @@ app.get('/api/public/team/:id/photo', async (req, res) => {
     }
 });
 
-app.get('/api/team', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.get('/api/team', requirePermission('manage_team', 'Insufficient clearance level.'), async (req, res) => {
     try {
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        
-        if (decoded.role !== 'EXECUTIVE_TECHNICAL_DIRECTOR') {
-            return res.status(403).json({ error: "Insufficient clearance level." });
-        }
-
         const users = await prisma.user.findMany({
             select: {
                 id: true, fullName: true, email: true, role: true, permissions: true, isActive: true, createdAt: true,
@@ -405,22 +376,16 @@ app.get('/api/team', async (req, res) => {
     }
 });
 
-app.post('/api/team/provision', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.post('/api/team/provision', requirePermission('manage_team'), async (req, res) => {
     try {
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        
-        if (decoded.role !== 'EXECUTIVE_TECHNICAL_DIRECTOR') {
-            return res.status(403).json({ error: "Insufficient clearance." });
-        }
-
         const { fullName, email, password, role } = req.body;
 
         if (!fullName || !email || !password || !role) {
             return res.status(400).json({ error: "Missing required personnel data." });
+        }
+
+        if (!isValidRole(role)) {
+            return res.status(400).json({ error: "Invalid role." });
         }
 
         const profile = buildTeamProfileData(req.body, { partial: false });
@@ -438,7 +403,7 @@ app.post('/api/team/provision', async (req, res) => {
             data: {
                 fullName, email, passwordHash, role,
                 ...profile.data,
-                permissions: role === 'BUSINESS_DEVELOPMENT' ? ['manage_leads'] : ['view_projects']
+                permissions: permissionsFor(role)
             },
             select: {
                 id: true, fullName: true, email: true, role: true, isActive: true, createdAt: true,
@@ -448,7 +413,7 @@ app.post('/api/team/provision', async (req, res) => {
 
         await writeAudit(prisma, {
             action: 'TEAM_PROVISIONED',
-            userId: decoded.userId,
+            userId: req.user.id,
             metadata: { targetUserId: newUser.id, role: newUser.role }
         });
         const { photoData, ...safeUser } = newUser;
@@ -459,21 +424,18 @@ app.post('/api/team/provision', async (req, res) => {
     }
 });
 
-app.patch('/api/team/:id', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.patch('/api/team/:id', requirePermission('manage_team'), async (req, res) => {
     try {
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        if (decoded.role !== 'EXECUTIVE_TECHNICAL_DIRECTOR') return res.status(403).json({ error: "Insufficient clearance." });
-
         const { id } = req.params;
         const { fullName, role, isActive } = req.body;
 
         if (isActive === false) {
-            const protection = selfRemovalError(decoded.userId, id);
+            const protection = selfRemovalError(req.user.id, id);
             if (protection) return res.status(400).json({ error: protection });
+        }
+
+        if (role !== undefined && !isValidRole(role)) {
+            return res.status(400).json({ error: "Invalid role." });
         }
 
         const profile = buildTeamProfileData(req.body, { partial: true });
@@ -486,7 +448,7 @@ app.patch('/api/team/:id', async (req, res) => {
             data: { 
                 fullName, role, isActive,
                 ...profile.data,
-                permissions: role === 'BUSINESS_DEVELOPMENT' ? ['manage_leads'] : ['view_projects']
+                ...(role !== undefined ? { permissions: permissionsFor(role) } : {})
             },
             select: {
                 id: true, fullName: true, email: true, role: true, permissions: true, isActive: true, createdAt: true,
@@ -496,7 +458,7 @@ app.patch('/api/team/:id', async (req, res) => {
 
         await writeAudit(prisma, {
             action: isActive === false ? 'TEAM_DEACTIVATED' : 'TEAM_UPDATED',
-            userId: decoded.userId,
+            userId: req.user.id,
             metadata: { targetUserId: updatedUser.id, role: updatedUser.role, isActive: updatedUser.isActive }
         });
         const { photoData, ...safeUser } = updatedUser;
@@ -507,23 +469,16 @@ app.patch('/api/team/:id', async (req, res) => {
     }
 });
 
-app.delete('/api/team/:id', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.delete('/api/team/:id', requirePermission('manage_team'), async (req, res) => {
     try {
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        if (decoded.role !== 'EXECUTIVE_TECHNICAL_DIRECTOR') return res.status(403).json({ error: "Insufficient clearance." });
-
         const { id } = req.params;
-        const protection = selfRemovalError(decoded.userId, id);
+        const protection = selfRemovalError(req.user.id, id);
         if (protection) return res.status(400).json({ error: protection });
 
         await prisma.user.delete({ where: { id } });
         await writeAudit(prisma, {
             action: 'TEAM_DELETED',
-            userId: decoded.userId,
+            userId: req.user.id,
             metadata: { targetUserId: id }
         });
 
@@ -538,12 +493,8 @@ app.delete('/api/team/:id', async (req, res) => {
 // --- MODULE 3: CRM LEADS PIPELINE ---
 // ==========================================
 
-app.get('/api/leads', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.get('/api/leads', requirePermission('manage_leads'), async (req, res) => {
     try {
-        jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
         const leads = await prisma.lead.findMany({
             orderBy: { updatedAt: 'desc' },
             include: {
@@ -558,19 +509,16 @@ app.get('/api/leads', async (req, res) => {
     }
 });
 
-app.post('/api/leads', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.post('/api/leads', requirePermission('manage_leads'), async (req, res) => {
     try {
-        const actor = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+        const actor = req.user;
         const parsed = buildLeadCreate(req.body);
         if (parsed.error) return res.status(400).json({ error: parsed.error });
 
         const newLead = await prisma.lead.create({ data: parsed.data });
         await writeAudit(prisma, {
             action: 'LEAD_CREATED',
-            userId: actor.userId,
+            userId: actor.id,
             metadata: { leadId: newLead.id, companyName: newLead.companyName, estimatedValue: newLead.estimatedValue }
         });
         res.json({ success: true, lead: newLead });
@@ -580,12 +528,9 @@ app.post('/api/leads', async (req, res) => {
     }
 });
 
-app.patch('/api/leads/:id', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.patch('/api/leads/:id', requirePermission('manage_leads'), async (req, res) => {
     try {
-        const actor = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+        const actor = req.user;
         const { id } = req.params;
         const parsed = buildLeadUpdate(req.body);
         if (parsed.error) return res.status(400).json({ error: parsed.error });
@@ -599,11 +544,11 @@ app.patch('/api/leads/:id', async (req, res) => {
         });
         if (parsed.status) {
             await prisma.leadActivity.create({
-                data: { leadId: id, userId: actor.userId, type: 'STAGE_CHANGED', content: `Lead moved to ${parsed.status}.` }
+                data: { leadId: id, userId: actor.id, type: 'STAGE_CHANGED', content: `Lead moved to ${parsed.status}.` }
             });
             await writeAudit(prisma, {
                 action: 'LEAD_STATUS_CHANGED',
-                userId: actor.userId,
+                userId: actor.id,
                 metadata: { leadId: id, companyName: updatedLead.companyName, from: existing.status, to: parsed.status }
             });
         }
@@ -611,7 +556,7 @@ app.patch('/api/leads/:id', async (req, res) => {
         if (changedFields.length > 0) {
             await writeAudit(prisma, {
                 action: 'LEAD_UPDATED',
-                userId: actor.userId,
+                userId: actor.id,
                 metadata: { leadId: id, companyName: updatedLead.companyName, fields: changedFields }
             });
         }
@@ -622,7 +567,7 @@ app.patch('/api/leads/:id', async (req, res) => {
     }
 });
 
-app.delete('/api/leads/:id', director, run(async (req, res) => {
+app.delete('/api/leads/:id', requirePermission('delete_leads'), run(async (req, res) => {
     const { id } = req.params;
     const existing = await prisma.lead.findUnique({ where: { id }, select: { id: true, companyName: true } });
     if (!existing) return res.status(404).json({ error: 'Lead not found.' });
@@ -636,18 +581,15 @@ app.delete('/api/leads/:id', director, run(async (req, res) => {
     res.json({ success: true });
 }));
 
-app.post('/api/leads/:id/activities', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized access' });
-
+app.post('/api/leads/:id/activities', requirePermission('manage_leads'), async (req, res) => {
     try {
-        const actor = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+        const actor = req.user;
         const content = String(req.body.content || '').trim().slice(0, 4000);
         const type = String(req.body.type || 'NOTE').trim().slice(0, 50);
         if (!content) return res.status(400).json({ error: 'Activity content is required.' });
 
         const activity = await prisma.leadActivity.create({
-            data: { leadId: req.params.id, userId: actor.userId, type, content },
+            data: { leadId: req.params.id, userId: actor.id, type, content },
             include: { user: { select: { fullName: true } } }
         });
         res.json({ success: true, activity });
@@ -658,17 +600,8 @@ app.post('/api/leads/:id/activities', async (req, res) => {
 });
 
 // --- SECURITY AUDIT LEDGER ---
-app.get('/api/audit', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized access' });
-
+app.get('/api/audit', requirePermission('view_audit'), async (req, res) => {
     try {
-        const token = authHeader.split(' ')[1];
-        const jwtToken = jwt.verify(token, JWT_SECRET);
-        if (jwtToken.role !== 'EXECUTIVE_TECHNICAL_DIRECTOR') {
-            return res.status(403).json({ error: 'Insufficient clearance.' });
-        }
-
         const logs = await prisma.auditLog.findMany({
             orderBy: { timestamp: 'desc' },
             take: 100,
@@ -685,12 +618,8 @@ app.get('/api/audit', async (req, res) => {
 // --- MODULE 4: PROJECT EXECUTION MATRIX ---
 // ==========================================
 
-app.get('/api/projects', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.get('/api/projects', requirePermission('manage_projects'), async (req, res) => {
     try {
-        jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
         const projects = await prisma.project.findMany({
             orderBy: { updatedAt: 'desc' },
             include: { 
@@ -705,12 +634,8 @@ app.get('/api/projects', async (req, res) => {
     }
 });
 
-app.post('/api/projects', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.post('/api/projects', requirePermission('manage_projects'), async (req, res) => {
     try {
-        jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
         const { title, description, leadId, deadline, teamIds, progress } = req.body;
         if (!title || !description) return res.status(400).json({ error: "Project Title and Description are required." });
 
@@ -730,12 +655,8 @@ app.post('/api/projects', async (req, res) => {
     }
 });
 
-app.patch('/api/projects/:id', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.patch('/api/projects/:id', requirePermission('manage_projects'), async (req, res) => {
     try {
-        jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
         const { id } = req.params;
         const { status, repoUrl, deploymentUrl, progress } = req.body;
 
@@ -754,18 +675,9 @@ app.patch('/api/projects/:id', async (req, res) => {
 // --- MODULE 5: SECURE CLIENT PORTAL ---
 // ==========================================
 
-app.get('/api/client/project', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.get('/api/client/project', requireClient, async (req, res) => {
     try {
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        
-        const user = await prisma.user.findUnique({ where: { id: decoded.userId } });
-        if (!user || user.role !== 'CLIENT') {
-            return res.status(403).json({ error: "Restricted: Client clearance required." });
-        }
+        const user = req.user;
 
         const project = await prisma.project.findFirst({
             where: { lead: { email: user.email } },
@@ -804,24 +716,7 @@ app.get('/api/client/project', async (req, res) => {
 });
 
 // --- CLIENT PORTAL HELPERS ---
-// Raw JWT + live-user check used by the /api/client/* routes.
-const requireClient = async (req, res, next) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized access' });
-    try {
-        const decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
-        const user = await prisma.user.findUnique({ where: { id: decoded.userId } });
-        if (!user || !user.isActive || user.role !== 'CLIENT') {
-            return res.status(403).json({ error: 'Restricted: Client clearance required.' });
-        }
-        req.user = user;
-        next();
-    } catch (err) {
-        return res.status(401).json({ error: 'Invalid or expired token' });
-    }
-};
 const findClientProject = user => prisma.project.findFirst({ where: { lead: { email: user.email } } });
-const staffOnly = requireRole(r => r !== 'CLIENT');
 
 // --- CLIENT MEETINGS ---
 app.post('/api/client/meetings', requireClient, run(async (req, res) => {
@@ -855,7 +750,7 @@ app.get('/api/client/meetings', requireClient, run(async (req, res) => {
     res.json({ success: true, meetings });
 }));
 
-app.get('/api/projects/:id/meetings', staffOnly, run(async (req, res) => {
+app.get('/api/projects/:id/meetings', requirePermission('manage_projects'), run(async (req, res) => {
     const project = await prisma.project.findUnique({ where: { id: req.params.id }, select: { id: true } });
     if (!project) return res.status(404).json({ error: 'Project not found.' });
 
@@ -867,7 +762,7 @@ app.get('/api/projects/:id/meetings', staffOnly, run(async (req, res) => {
     res.json({ success: true, meetings });
 }));
 
-app.patch('/api/meetings/:id', staffOnly, run(async (req, res) => {
+app.patch('/api/meetings/:id', requirePermission('manage_projects'), run(async (req, res) => {
     const parsed = meetingStatusFromBody(req.body);
     if (parsed.error) return res.status(400).json({ error: parsed.error });
 
@@ -929,7 +824,7 @@ app.post('/api/client/documents', requireClient, run(async (req, res) => {
     });
 }));
 
-app.get('/api/documents/:id/download', requireRole(() => true), run(async (req, res) => {
+app.get('/api/documents/:id/download', requireAuth, run(async (req, res) => {
     const document = await prisma.document.findUnique({ where: { id: req.params.id } });
     if (!document) return res.status(404).json({ error: 'Document not found.' });
 
@@ -947,7 +842,7 @@ app.get('/api/documents/:id/download', requireRole(() => true), run(async (req, 
 }));
 
 // --- CLIENT MESSAGES (TEAM SIDE) ---
-app.get('/api/projects/:id/messages', staffOnly, run(async (req, res) => {
+app.get('/api/projects/:id/messages', requirePermission('manage_projects'), run(async (req, res) => {
     const project = await prisma.project.findUnique({ where: { id: req.params.id }, select: { id: true } });
     if (!project) return res.status(404).json({ error: 'Project not found.' });
 
@@ -959,7 +854,7 @@ app.get('/api/projects/:id/messages', staffOnly, run(async (req, res) => {
     res.json({ success: true, messages });
 }));
 
-app.post('/api/projects/:id/messages', staffOnly, run(async (req, res) => {
+app.post('/api/projects/:id/messages', requirePermission('manage_projects'), run(async (req, res) => {
     const content = typeof req.body.content === 'string' ? req.body.content.trim() : '';
     if (!content) return res.status(400).json({ error: 'Message content is required.' });
 
@@ -982,19 +877,9 @@ app.post('/api/projects/:id/messages', staffOnly, run(async (req, res) => {
 // --- MODULE 6: SUPPORT MATRIX (TICKETING) ---
 // ==========================================
 
-app.post('/api/client/tickets', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.post('/api/client/tickets', requireAuth, async (req, res) => {
     try {
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        
-        const user = await prisma.user.findUnique({
-            where: { id: decoded.userId },
-            select: { id: true, email: true, role: true, isActive: true }
-        });
-        if (!user || !user.isActive) return res.status(403).json({ error: "Insufficient clearance." });
+        const user = req.user;
 
         const { subject, description, priority } = req.body;
         if (!subject || !description) return res.status(400).json({ error: "Missing required ticket data." });
@@ -1037,7 +922,7 @@ const ticketInclude = {
         include: { sender: { select: { fullName: true, role: true } } }
     }
 };
-const supportRole = requireRole(r => r !== 'CLIENT');
+const supportRole = requirePermission('manage_support');
 
 app.get('/api/client/tickets', requireClient, run(async (req, res) => {
     const tickets = await prisma.ticket.findMany({
@@ -1082,15 +967,8 @@ const handleTicketStatusUpdate = async (req, res, actorId) => {
     }
 };
 
-app.get('/api/tickets', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.get('/api/tickets', requirePermission('manage_support'), async (req, res) => {
     try {
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        if (decoded.role === 'CLIENT') return res.status(403).json({ error: "Restricted clearance." });
-
         const tickets = await prisma.ticket.findMany({
             orderBy: { createdAt: 'desc' },
             include: ticketInclude
@@ -1103,19 +981,8 @@ app.get('/api/tickets', async (req, res) => {
     }
 });
 
-app.patch('/api/tickets/:id', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
-    let decoded;
-    try {
-        decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
-    } catch {
-        return res.status(401).json({ error: "Unauthorized access" });
-    }
-    if (decoded.role === 'CLIENT') return res.status(403).json({ error: "Restricted clearance." });
-
-    return handleTicketStatusUpdate(req, res, decoded.userId);
+app.patch('/api/tickets/:id', requirePermission('manage_support'), async (req, res) => {
+    return handleTicketStatusUpdate(req, res, req.user.id);
 });
 
 // --- SUPPORT CENTER ROUTES (frontend contract) ---
@@ -1215,13 +1082,8 @@ app.post('/api/client/messages', requireClient, run(async (req, res) => {
 // ==========================================
 
 // Standard authenticated API route
-app.get('/api/clients', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
-
+app.get('/api/clients', requirePermission('manage_clients'), async (req, res) => {
     try {
-        jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
-        
         // FIX: Query the User model for the 'CLIENT' role
         const clients = await prisma.user.findMany({
             where: { role: 'CLIENT' },
@@ -1245,7 +1107,7 @@ app.get('/api/clients', async (req, res) => {
 });
 
 // Direct route fallback to catch the specific interceptor call
-app.get('/clients', async (req, res) => {
+app.get('/clients', requirePermission('manage_clients'), async (req, res) => {
     try {
         // FIX: Query the User model for the 'CLIENT' role
         const clients = await prisma.user.findMany({
