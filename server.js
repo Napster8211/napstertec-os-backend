@@ -7,6 +7,14 @@ const { normalizeContactPayload, validateContactPayload } = require('./lib/conta
 const { TICKET_STATUSES, buildLeadCreate, buildLeadUpdate } = require('./lib/leadUpdates');
 const { writeAudit } = require('./lib/audit');
 const {
+    decodePhotoDataUrl,
+    buildTeamProfileData,
+    selfRemovalError,
+    toTeamMember,
+    toPublicTeamMember,
+    PUBLIC_TEAM_WHERE
+} = require('./lib/teamProfile');
+const {
     buildMeetingRequest,
     meetingStatusFromBody,
     validateDocumentUpload,
@@ -121,6 +129,23 @@ const ensureLeadSchema = async () => {
             END IF;
         END $$;
     `);
+
+    // Team public profiles. The backfill runs only when "showOnSite" is first
+    // added, so later admin visibility choices are kept on every restart.
+    await pool.query(`
+        DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'User' AND column_name = 'siteTitle') THEN
+                ALTER TABLE "User" ADD COLUMN "siteTitle" TEXT;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'User' AND column_name = 'showOnSite') THEN
+                ALTER TABLE "User" ADD COLUMN "showOnSite" BOOLEAN NOT NULL DEFAULT false;
+                UPDATE "User" SET "showOnSite" = true WHERE "role" <> 'CLIENT';
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'User' AND column_name = 'photoData') THEN
+                ALTER TABLE "User" ADD COLUMN "photoData" TEXT;
+            END IF;
+        END $$;
+    `);
 };
 
 // --- SYSTEM MIDDLEWARE ---
@@ -138,6 +163,8 @@ app.use(cors({
 }));
 // Client document uploads carry a base64 data URL (up to 5 MB decoded).
 app.use('/api/client/documents', express.json({ limit: '8mb' }));
+// Team profile photos carry a base64 data URL (up to 2 MB decoded).
+app.use('/api/team', express.json({ limit: '4mb' }));
 app.use(express.json({ limit: '50kb' }));
 app.set('trust proxy', 1);
 
@@ -306,17 +333,47 @@ app.get('/api/auth/me', async (req, res) => {
 // --- MODULE 2: TEAM & PROVISIONING MATRIX ---
 // ==========================================
 
+// IDs of users that have an uploaded photo, without loading the photo bytes.
+const userIdsWithPhoto = async (ids) => {
+    if (!ids.length) return new Set();
+    const rows = await prisma.user.findMany({
+        where: { id: { in: ids }, photoData: { not: null } },
+        select: { id: true }
+    });
+    return new Set(rows.map(row => row.id));
+};
+
 app.get('/api/public/team', async (req, res) => {
     try {
-        const team = await prisma.user.findMany({
-            where: { isActive: true, role: { not: 'CLIENT' } },
-            select: { id: true, fullName: true, role: true, bio: true, profileImage: true },
+        const users = await prisma.user.findMany({
+            where: PUBLIC_TEAM_WHERE,
+            select: { id: true, fullName: true, role: true, siteTitle: true, bio: true, profileImage: true },
             orderBy: { createdAt: 'asc' }
         });
+        const withPhoto = await userIdsWithPhoto(users.map(user => user.id));
+        const team = users.map(user => toPublicTeamMember(user, withPhoto.has(user.id)));
         res.json({ success: true, team });
     } catch (err) {
         console.error("[BACKEND] ❌ Public Team Route Error:", err.message);
         res.status(500).json({ error: "Failed to load public team data." });
+    }
+});
+
+app.get('/api/public/team/:id/photo', async (req, res) => {
+    try {
+        const user = await prisma.user.findUnique({
+            where: { id: req.params.id },
+            select: { photoData: true }
+        });
+        const photo = user ? decodePhotoDataUrl(user.photoData) : null;
+        if (!photo) return res.status(404).json({ error: "Photo not found." });
+
+        res.set('Content-Type', photo.mime);
+        res.set('Cache-Control', 'public, max-age=86400');
+        res.send(photo.buffer);
+    } catch (err) {
+        console.error("[BACKEND] ❌ Public Team Photo Error:", err.message);
+        res.status(500).json({ error: "Failed to load team photo." });
     }
 });
 
@@ -332,10 +389,15 @@ app.get('/api/team', async (req, res) => {
             return res.status(403).json({ error: "Insufficient clearance level." });
         }
 
-        const team = await prisma.user.findMany({
-            select: { id: true, fullName: true, email: true, role: true, permissions: true, isActive: true, createdAt: true },
+        const users = await prisma.user.findMany({
+            select: {
+                id: true, fullName: true, email: true, role: true, permissions: true, isActive: true, createdAt: true,
+                bio: true, profileImage: true, siteTitle: true, showOnSite: true
+            },
             orderBy: { createdAt: 'desc' }
         });
+        const withPhoto = await userIdsWithPhoto(users.map(user => user.id));
+        const team = users.map(user => toTeamMember(user, withPhoto.has(user.id)));
         res.json({ success: true, team });
     } catch (err) {
         console.error("[BACKEND] ❌ Team Matrix Error:", err.message);
@@ -355,10 +417,15 @@ app.post('/api/team/provision', async (req, res) => {
             return res.status(403).json({ error: "Insufficient clearance." });
         }
 
-        const { fullName, email, password, role, bio, profileImage } = req.body;
+        const { fullName, email, password, role } = req.body;
 
         if (!fullName || !email || !password || !role) {
             return res.status(400).json({ error: "Missing required personnel data." });
+        }
+
+        const profile = buildTeamProfileData(req.body, { partial: false });
+        if (profile.error) {
+            return res.status(profile.status || 400).json({ error: profile.error });
         }
 
         const existingUser = await prisma.user.findUnique({ where: { email } });
@@ -370,11 +437,13 @@ app.post('/api/team/provision', async (req, res) => {
         const newUser = await prisma.user.create({
             data: {
                 fullName, email, passwordHash, role,
-                bio: bio || null,
-                profileImage: profileImage || null,
+                ...profile.data,
                 permissions: role === 'BUSINESS_DEVELOPMENT' ? ['manage_leads'] : ['view_projects']
             },
-            select: { id: true, fullName: true, email: true, role: true, isActive: true, createdAt: true }
+            select: {
+                id: true, fullName: true, email: true, role: true, isActive: true, createdAt: true,
+                bio: true, profileImage: true, siteTitle: true, showOnSite: true, photoData: true
+            }
         });
 
         await writeAudit(prisma, {
@@ -382,7 +451,8 @@ app.post('/api/team/provision', async (req, res) => {
             userId: decoded.userId,
             metadata: { targetUserId: newUser.id, role: newUser.role }
         });
-        res.json({ success: true, user: newUser });
+        const { photoData, ...safeUser } = newUser;
+        res.json({ success: true, user: toTeamMember(safeUser, Boolean(photoData)) });
     } catch (err) {
         console.error("[BACKEND] ❌ Provisioning Error:", err.message);
         res.status(500).json({ error: "Failed to provision personnel." });
@@ -399,13 +469,28 @@ app.patch('/api/team/:id', async (req, res) => {
         if (decoded.role !== 'EXECUTIVE_TECHNICAL_DIRECTOR') return res.status(403).json({ error: "Insufficient clearance." });
 
         const { id } = req.params;
-        const { fullName, role, bio, profileImage, isActive } = req.body;
+        const { fullName, role, isActive } = req.body;
+
+        if (isActive === false) {
+            const protection = selfRemovalError(decoded.userId, id);
+            if (protection) return res.status(400).json({ error: protection });
+        }
+
+        const profile = buildTeamProfileData(req.body, { partial: true });
+        if (profile.error) {
+            return res.status(profile.status || 400).json({ error: profile.error });
+        }
 
         const updatedUser = await prisma.user.update({
             where: { id },
             data: { 
-                fullName, role, bio, profileImage, isActive,
+                fullName, role, isActive,
+                ...profile.data,
                 permissions: role === 'BUSINESS_DEVELOPMENT' ? ['manage_leads'] : ['view_projects']
+            },
+            select: {
+                id: true, fullName: true, email: true, role: true, permissions: true, isActive: true, createdAt: true,
+                bio: true, profileImage: true, siteTitle: true, showOnSite: true, photoData: true
             }
         });
 
@@ -414,7 +499,8 @@ app.patch('/api/team/:id', async (req, res) => {
             userId: decoded.userId,
             metadata: { targetUserId: updatedUser.id, role: updatedUser.role, isActive: updatedUser.isActive }
         });
-        res.json({ success: true, user: updatedUser });
+        const { photoData, ...safeUser } = updatedUser;
+        res.json({ success: true, user: toTeamMember(safeUser, Boolean(photoData)) });
     } catch (err) {
         console.error("[BACKEND] ❌ Update Error:", err.message);
         res.status(500).json({ error: "Failed to update personnel dossier." });
@@ -431,6 +517,9 @@ app.delete('/api/team/:id', async (req, res) => {
         if (decoded.role !== 'EXECUTIVE_TECHNICAL_DIRECTOR') return res.status(403).json({ error: "Insufficient clearance." });
 
         const { id } = req.params;
+        const protection = selfRemovalError(decoded.userId, id);
+        if (protection) return res.status(400).json({ error: protection });
+
         await prisma.user.delete({ where: { id } });
         await writeAudit(prisma, {
             action: 'TEAM_DELETED',
@@ -1184,7 +1273,10 @@ app.get('/clients', async (req, res) => {
 // Return JSON (not HTML) when a body exceeds its parser limit.
 app.use((err, req, res, next) => {
     if (err && (err.type === 'entity.too.large' || err.status === 413)) {
-        return res.status(413).json({ error: 'File is too large. Maximum size is 5 MB.' });
+        const message = req.path.startsWith('/api/team')
+            ? 'Photo is too large. Maximum size is 2 MB.'
+            : 'File is too large. Maximum size is 5 MB.';
+        return res.status(413).json({ error: message });
     }
     return next(err);
 });
