@@ -18,6 +18,7 @@ enum SystemRole {
 
 enum LeadStatus {
   NEW_LEAD
+  DISCOVERY_CALL
   CONTACTED
   DEMO_SCHEDULED
   PROPOSAL_SENT
@@ -70,6 +71,7 @@ model User {
   leadActivities LeadActivity[]
   projects       Project[]  @relation("ProjectTeam")
   tickets        Ticket[]
+  ticketMessages TicketMessage[]
   auditLogs      AuditLog[]
   
   // New Enterprise Portal Relations
@@ -90,6 +92,7 @@ model Lead {
   budgetRange    String?
   timeline       String?
   source         String      @default("MANUAL")
+  estimatedValue Float       @default(0)
   status         LeadStatus @default(NEW_LEAD)
   
   meetingNotes   String?    @db.Text
@@ -249,8 +252,23 @@ model Ticket {
   projectId   String
   project     Project  @relation(fields: [projectId], references: [id])
 
+  messages    TicketMessage[]
+
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+}
+
+model TicketMessage {
+  id        String   @id @default(uuid())
+  ticketId  String
+  ticket    Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  senderId  String
+  sender    User     @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  type      String   @default("PUBLIC") // PUBLIC, INTERNAL
+  content   String   @db.Text
+  createdAt DateTime @default(now())
+
+  @@index([ticketId, createdAt])
 }
 
 model PortfolioItem {
