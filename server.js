@@ -4,6 +4,8 @@ const cors = require('cors');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const { normalizeContactPayload, validateContactPayload } = require('./lib/contactLead');
+const { TICKET_STATUSES, buildLeadCreate, buildLeadUpdate } = require('./lib/leadUpdates');
+const { writeAudit } = require('./lib/audit');
 
 // --- PRISMA 7 CLOUD ADAPTER SETUP ---
 const { Pool } = require('pg');
@@ -23,6 +25,9 @@ if (!JWT_SECRET) throw new Error('JWT_SECRET is not set');
 // Render's free tier does not provide Shell access, so keep the small schema
 // extension required by the CRM safe to apply during every service startup.
 const ensureLeadSchema = async () => {
+    // ADD VALUE cannot share a transaction with other statements on older Postgres.
+    await pool.query(`ALTER TYPE "LeadStatus" ADD VALUE IF NOT EXISTS 'DISCOVERY_CALL';`);
+
     await pool.query(`
         ALTER TABLE "Lead"
             ADD COLUMN IF NOT EXISTS "projectType" TEXT,
@@ -31,6 +36,9 @@ const ensureLeadSchema = async () => {
             ADD COLUMN IF NOT EXISTS "budgetRange" TEXT,
             ADD COLUMN IF NOT EXISTS "timeline" TEXT,
             ADD COLUMN IF NOT EXISTS "source" TEXT NOT NULL DEFAULT 'MANUAL';
+
+        ALTER TABLE "Lead"
+            ADD COLUMN IF NOT EXISTS "estimatedValue" DOUBLE PRECISION NOT NULL DEFAULT 0;
 
         CREATE TABLE IF NOT EXISTS "LeadActivity" (
             "id" TEXT NOT NULL,
@@ -45,6 +53,19 @@ const ensureLeadSchema = async () => {
         CREATE INDEX IF NOT EXISTS "LeadActivity_leadId_createdAt_idx"
             ON "LeadActivity"("leadId", "createdAt");
 
+        CREATE TABLE IF NOT EXISTS "TicketMessage" (
+            "id" TEXT NOT NULL,
+            "ticketId" TEXT NOT NULL,
+            "senderId" TEXT NOT NULL,
+            "type" TEXT NOT NULL DEFAULT 'PUBLIC',
+            "content" TEXT NOT NULL,
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "TicketMessage_pkey" PRIMARY KEY ("id")
+        );
+
+        CREATE INDEX IF NOT EXISTS "TicketMessage_ticketId_createdAt_idx"
+            ON "TicketMessage"("ticketId", "createdAt");
+
         DO $$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LeadActivity_leadId_fkey') THEN
                 ALTER TABLE "LeadActivity" ADD CONSTRAINT "LeadActivity_leadId_fkey"
@@ -53,6 +74,14 @@ const ensureLeadSchema = async () => {
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LeadActivity_userId_fkey') THEN
                 ALTER TABLE "LeadActivity" ADD CONSTRAINT "LeadActivity_userId_fkey"
                     FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'TicketMessage_ticketId_fkey') THEN
+                ALTER TABLE "TicketMessage" ADD CONSTRAINT "TicketMessage_ticketId_fkey"
+                    FOREIGN KEY ("ticketId") REFERENCES "Ticket"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'TicketMessage_senderId_fkey') THEN
+                ALTER TABLE "TicketMessage" ADD CONSTRAINT "TicketMessage_senderId_fkey"
+                    FOREIGN KEY ("senderId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
             END IF;
         END $$;
     `);
@@ -80,8 +109,9 @@ const requireRole = (allow) => async (req, res, next) => {
     try { id = jwt.verify((req.headers.authorization || '').split(' ')[1], JWT_SECRET).userId; }
     catch { return res.status(401).json({ error: 'Unauthorized access' }); }
     try {
-        const user = await prisma.user.findUnique({ where: { id }, select: { role: true, isActive: true } });
+        const user = await prisma.user.findUnique({ where: { id }, select: { id: true, role: true, isActive: true } });
         if (!user || !user.isActive || !allow(user.role)) return res.status(403).json({ error: 'Insufficient clearance.' });
+        req.user = user;
         next();
     } catch { res.status(500).json({ error: 'Internal server error' }); }
 };
@@ -116,14 +146,28 @@ const notifyNewLead = async lead => {
 const newest = { orderBy: { createdAt: 'desc' } };
 app.get('/api/portfolio', run(async (req, res) => res.json(await prisma.portfolioItem.findMany({ where: { published: true }, ...newest }))));
 app.get('/api/portfolio/all', director, run(async (req, res) => res.json(await prisma.portfolioItem.findMany(newest))));
-const save = write => run(async (req, res) => {
+const save = (action, write) => run(async (req, res) => {
     const data = toItem(req.body);
     if (!data.title || !data.summary) return res.status(400).json({ error: 'Title and summary are required.' });
-    res.json(await write(data, req.params.id));
+    const item = await write(data, req.params.id);
+    await writeAudit(prisma, {
+        action,
+        userId: req.user ? req.user.id : null,
+        metadata: { portfolioId: item.id, title: item.title }
+    });
+    res.json(item);
 });
-app.post('/api/portfolio', director, save(data => prisma.portfolioItem.create({ data })));
-app.patch('/api/portfolio/:id', director, save((data, id) => prisma.portfolioItem.update({ where: { id }, data })));
-app.delete('/api/portfolio/:id', director, run(async (req, res) => { await prisma.portfolioItem.delete({ where: { id: req.params.id } }); res.json({ success: true }); }));
+app.post('/api/portfolio', director, save('PORTFOLIO_CREATED', data => prisma.portfolioItem.create({ data })));
+app.patch('/api/portfolio/:id', director, save('PORTFOLIO_UPDATED', (data, id) => prisma.portfolioItem.update({ where: { id }, data })));
+app.delete('/api/portfolio/:id', director, run(async (req, res) => {
+    const item = await prisma.portfolioItem.delete({ where: { id: req.params.id } });
+    await writeAudit(prisma, {
+        action: 'PORTFOLIO_DELETED',
+        userId: req.user ? req.user.id : null,
+        metadata: { portfolioId: item.id, title: item.title }
+    });
+    res.json({ success: true });
+}));
 
 // --- PUBLIC ENQUIRIES (saved as CRM leads) ---
 const hits = new Map();
@@ -151,6 +195,11 @@ app.post('/api/contact', run(async (req, res) => {
             activities: { create: { type: 'INBOUND_INQUIRY', content: message } }
         }
     });
+    await writeAudit(prisma, {
+        action: 'LEAD_CREATED',
+        userId: null,
+        metadata: { leadId: lead.id, companyName: lead.companyName, source: 'WEBSITE_CONTACT_FORM' }
+    });
     await notifyNewLead({ id: lead.id, name, company, email, phone, projectType, preferredContact, budgetRange, timeline, message, source: 'WEBSITE_CONTACT_FORM' });
     res.json({ success: true, leadId: lead.id });
 }));
@@ -165,14 +214,29 @@ app.post('/api/auth/login', async (req, res) => {
         const user = await prisma.user.findUnique({ where: { email } });
         
         if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+            await writeAudit(prisma, {
+                action: 'LOGIN_FAILED',
+                userId: user ? user.id : null,
+                metadata: { email }
+            });
             return res.status(401).json({ error: "Invalid credentials" });
         }
 
         if (!user.isActive) {
+            await writeAudit(prisma, {
+                action: 'LOGIN_FAILED',
+                userId: user.id,
+                metadata: { email, reason: 'ACCOUNT_INACTIVE' }
+            });
             return res.status(403).json({ error: "Account suspended. Contact system administrator." });
         }
 
         const token = jwt.sign({ userId: user.id, role: user.role }, JWT_SECRET, { expiresIn: '12h' });
+        await writeAudit(prisma, {
+            action: 'LOGIN_SUCCESS',
+            userId: user.id,
+            metadata: { role: user.role }
+        });
         res.json({ success: true, token, role: user.role });
     } catch (err) {
         console.error("[BACKEND] ❌ Login Error:", err.message);
@@ -275,6 +339,11 @@ app.post('/api/team/provision', async (req, res) => {
             select: { id: true, fullName: true, email: true, role: true, isActive: true, createdAt: true }
         });
 
+        await writeAudit(prisma, {
+            action: 'TEAM_PROVISIONED',
+            userId: decoded.userId,
+            metadata: { targetUserId: newUser.id, role: newUser.role }
+        });
         res.json({ success: true, user: newUser });
     } catch (err) {
         console.error("[BACKEND] ❌ Provisioning Error:", err.message);
@@ -302,6 +371,11 @@ app.patch('/api/team/:id', async (req, res) => {
             }
         });
 
+        await writeAudit(prisma, {
+            action: isActive === false ? 'TEAM_DEACTIVATED' : 'TEAM_UPDATED',
+            userId: decoded.userId,
+            metadata: { targetUserId: updatedUser.id, role: updatedUser.role, isActive: updatedUser.isActive }
+        });
         res.json({ success: true, user: updatedUser });
     } catch (err) {
         console.error("[BACKEND] ❌ Update Error:", err.message);
@@ -320,6 +394,11 @@ app.delete('/api/team/:id', async (req, res) => {
 
         const { id } = req.params;
         await prisma.user.delete({ where: { id } });
+        await writeAudit(prisma, {
+            action: 'TEAM_DELETED',
+            userId: decoded.userId,
+            metadata: { targetUserId: id }
+        });
 
         res.json({ success: true });
     } catch (err) {
@@ -357,12 +436,15 @@ app.post('/api/leads', async (req, res) => {
     if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
 
     try {
-        jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
-        const { companyName, contactPerson, email, phone } = req.body;
-        if (!companyName || !email) return res.status(400).json({ error: "Company Name and Email are required." });
+        const actor = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+        const parsed = buildLeadCreate(req.body);
+        if (parsed.error) return res.status(400).json({ error: parsed.error });
 
-        const newLead = await prisma.lead.create({
-            data: { companyName, contactPerson, email, phone, status: 'NEW_LEAD', source: 'MANUAL' }
+        const newLead = await prisma.lead.create({ data: parsed.data });
+        await writeAudit(prisma, {
+            action: 'LEAD_CREATED',
+            userId: actor.userId,
+            metadata: { leadId: newLead.id, companyName: newLead.companyName, estimatedValue: newLead.estimatedValue }
         });
         res.json({ success: true, lead: newLead });
     } catch (err) {
@@ -378,33 +460,32 @@ app.patch('/api/leads/:id', async (req, res) => {
     try {
         const actor = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
         const { id } = req.params;
-        const { status, meetingNotes, projectType, inquiryMessage, preferredContact, budgetRange, timeline, nextFollowUp, assignedToId, proposalLink } = req.body;
-        const data = {};
+        const parsed = buildLeadUpdate(req.body);
+        if (parsed.error) return res.status(400).json({ error: parsed.error });
 
-        if (status) data.status = status;
-        if (typeof meetingNotes === 'string') data.meetingNotes = meetingNotes.slice(0, 4000);
-        if (typeof projectType === 'string') data.projectType = projectType.slice(0, 200);
-        if (typeof inquiryMessage === 'string') data.inquiryMessage = inquiryMessage.slice(0, 4000);
-        if (typeof preferredContact === 'string') data.preferredContact = preferredContact.slice(0, 100);
-        if (typeof budgetRange === 'string') data.budgetRange = budgetRange.slice(0, 100);
-        if (typeof timeline === 'string') data.timeline = timeline.slice(0, 100);
-        if (typeof nextFollowUp === 'string' && nextFollowUp) data.nextFollowUp = new Date(nextFollowUp);
-        if (nextFollowUp === null) data.nextFollowUp = null;
-        if (typeof assignedToId === 'string' && assignedToId) data.assignedToId = assignedToId;
-        if (assignedToId === null) data.assignedToId = null;
-        if (typeof proposalLink === 'string') data.proposalLink = proposalLink.slice(0, 1000) || null;
-
-        if (Object.keys(data).length === 0) {
-            return res.status(400).json({ error: "At least one lead field is required." });
-        }
+        const existing = await prisma.lead.findUnique({ where: { id } });
+        if (!existing) return res.status(404).json({ error: 'Lead not found.' });
 
         const updatedLead = await prisma.lead.update({
             where: { id },
-            data
+            data: parsed.data
         });
-        if (status) {
+        if (parsed.status) {
             await prisma.leadActivity.create({
-                data: { leadId: id, userId: actor.userId, type: 'STAGE_CHANGED', content: `Lead moved to ${status}.` }
+                data: { leadId: id, userId: actor.userId, type: 'STAGE_CHANGED', content: `Lead moved to ${parsed.status}.` }
+            });
+            await writeAudit(prisma, {
+                action: 'LEAD_STATUS_CHANGED',
+                userId: actor.userId,
+                metadata: { leadId: id, companyName: updatedLead.companyName, from: existing.status, to: parsed.status }
+            });
+        }
+        const changedFields = Object.keys(parsed.data).filter(key => key !== 'status');
+        if (changedFields.length > 0) {
+            await writeAudit(prisma, {
+                action: 'LEAD_UPDATED',
+                userId: actor.userId,
+                metadata: { leadId: id, companyName: updatedLead.companyName, fields: changedFields }
             });
         }
         res.json({ success: true, lead: updatedLead });
@@ -413,6 +494,20 @@ app.patch('/api/leads/:id', async (req, res) => {
         res.status(500).json({ error: "Failed to update lead status." });
     }
 });
+
+app.delete('/api/leads/:id', director, run(async (req, res) => {
+    const { id } = req.params;
+    const existing = await prisma.lead.findUnique({ where: { id }, select: { id: true, companyName: true } });
+    if (!existing) return res.status(404).json({ error: 'Lead not found.' });
+
+    await prisma.lead.delete({ where: { id } });
+    await writeAudit(prisma, {
+        action: 'LEAD_DELETED',
+        userId: req.user ? req.user.id : null,
+        metadata: { leadId: id, companyName: existing.companyName }
+    });
+    res.json({ success: true });
+}));
 
 app.post('/api/leads/:id/activities', async (req, res) => {
     const authHeader = req.headers.authorization;
@@ -586,6 +681,11 @@ app.post('/api/client/tickets', async (req, res) => {
                 project: { connect: { id: projectId } }
             }
         });
+        await writeAudit(prisma, {
+            action: 'TICKET_CREATED',
+            userId: decoded.userId,
+            metadata: { ticketId: newTicket.id, projectId, status: newTicket.status }
+        });
 
         res.json({ success: true, ticket: newTicket });
     } catch (err) {
@@ -593,6 +693,50 @@ app.post('/api/client/tickets', async (req, res) => {
         res.status(500).json({ error: "Failed to submit support ticket." });
     }
 });
+
+const ticketInclude = {
+    client: { select: { fullName: true, email: true } },
+    project: { select: { title: true } },
+    messages: {
+        orderBy: { createdAt: 'asc' },
+        include: { sender: { select: { fullName: true, role: true } } }
+    }
+};
+const supportRole = requireRole(r => r !== 'CLIENT');
+
+const ticketStatusFromBody = (body = {}) => {
+    const status = typeof body.status === 'string' ? body.status.trim() : '';
+    if (!TICKET_STATUSES.includes(status)) {
+        return { error: `Status must be one of: ${TICKET_STATUSES.join(', ')}.` };
+    }
+    return { status };
+};
+
+const handleTicketStatusUpdate = async (req, res, actorId) => {
+    try {
+        const { id } = req.params;
+        const parsed = ticketStatusFromBody(req.body);
+        if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+        const existing = await prisma.ticket.findUnique({ where: { id }, select: { id: true, status: true } });
+        if (!existing) return res.status(404).json({ error: 'Ticket not found.' });
+
+        const updatedTicket = await prisma.ticket.update({
+            where: { id },
+            data: { status: parsed.status },
+            include: ticketInclude
+        });
+        await writeAudit(prisma, {
+            action: 'TICKET_STATUS_CHANGED',
+            userId: actorId,
+            metadata: { ticketId: id, from: existing.status, to: parsed.status }
+        });
+        res.json({ success: true, ticket: updatedTicket });
+    } catch (err) {
+        console.error("[BACKEND] ❌ Ticket Update Error:", err.message);
+        res.status(500).json({ error: "Failed to update support ticket." });
+    }
+};
 
 app.get('/api/tickets', async (req, res) => {
     const authHeader = req.headers.authorization;
@@ -605,10 +749,7 @@ app.get('/api/tickets', async (req, res) => {
 
         const tickets = await prisma.ticket.findMany({
             orderBy: { createdAt: 'desc' },
-            include: {
-                client: { select: { fullName: true, email: true } },
-                project: { select: { title: true } }
-            }
+            include: ticketInclude
         });
 
         res.json({ success: true, tickets });
@@ -622,24 +763,76 @@ app.patch('/api/tickets/:id', async (req, res) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
 
+    let decoded;
     try {
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        if (decoded.role === 'CLIENT') return res.status(403).json({ error: "Restricted clearance." });
-
-        const { id } = req.params;
-        const { status } = req.body;
-
-        const updatedTicket = await prisma.ticket.update({
-            where: { id },
-            data: { status }
-        });
-        res.json({ success: true, ticket: updatedTicket });
-    } catch (err) {
-        console.error("[BACKEND] ❌ Ticket Update Error:", err.message);
-        res.status(500).json({ error: "Failed to update support ticket." });
+        decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+    } catch {
+        return res.status(401).json({ error: "Unauthorized access" });
     }
+    if (decoded.role === 'CLIENT') return res.status(403).json({ error: "Restricted clearance." });
+
+    return handleTicketStatusUpdate(req, res, decoded.userId);
 });
+
+// --- SUPPORT CENTER ROUTES (frontend contract) ---
+app.get('/api/support/tickets', supportRole, run(async (req, res) => {
+    const tickets = await prisma.ticket.findMany({
+        orderBy: { createdAt: 'desc' },
+        include: ticketInclude
+    });
+    res.json({ success: true, tickets });
+}));
+
+app.get('/api/support/tickets/:id', supportRole, run(async (req, res) => {
+    const ticket = await prisma.ticket.findUnique({
+        where: { id: req.params.id },
+        include: ticketInclude
+    });
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+    res.json({ success: true, ticket });
+}));
+
+app.patch('/api/support/tickets/:id', supportRole, async (req, res) => {
+    return handleTicketStatusUpdate(req, res, req.user.id);
+});
+
+app.get('/api/support/tickets/:id/messages', supportRole, run(async (req, res) => {
+    const ticket = await prisma.ticket.findUnique({ where: { id: req.params.id }, select: { id: true } });
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+
+    const messages = await prisma.ticketMessage.findMany({
+        where: { ticketId: req.params.id },
+        orderBy: { createdAt: 'asc' },
+        include: { sender: { select: { fullName: true, role: true } } }
+    });
+    res.json({ success: true, messages });
+}));
+
+app.post('/api/support/tickets/:id/messages', supportRole, run(async (req, res) => {
+    const ticket = await prisma.ticket.findUnique({ where: { id: req.params.id }, select: { id: true } });
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+
+    const content = typeof req.body.content === 'string' ? req.body.content.trim().slice(0, 4000) : '';
+    if (!content) return res.status(400).json({ error: 'Message content is required.' });
+
+    const type = typeof req.body.type === 'string' && req.body.type.trim()
+        ? req.body.type.trim().toUpperCase()
+        : 'PUBLIC';
+    if (type !== 'PUBLIC' && type !== 'INTERNAL') {
+        return res.status(400).json({ error: 'Message type must be PUBLIC or INTERNAL.' });
+    }
+
+    const message = await prisma.ticketMessage.create({
+        data: { ticketId: req.params.id, senderId: req.user.id, type, content },
+        include: { sender: { select: { fullName: true, role: true } } }
+    });
+    await writeAudit(prisma, {
+        action: 'TICKET_MESSAGE_ADDED',
+        userId: req.user.id,
+        metadata: { ticketId: req.params.id, messageId: message.id, type }
+    });
+    res.json({ success: true, message });
+}));
 
 // ==========================================
 // --- MODULE 7: ENTERPRISE DATA (MESSAGES) ---
