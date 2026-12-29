@@ -9,6 +9,11 @@ datasource db {
 
 // --- ENUMS: Enforcing Strict System States ---
 enum SystemRole {
+  FOUNDER_CEO
+  FOUNDER_CTO
+  FOUNDER_COO
+  FOUNDER_CFO
+  FOUNDER_CCO
   EXECUTIVE_TECHNICAL_DIRECTOR
   BUSINESS_DEVELOPMENT
   MARKETING
@@ -57,7 +62,7 @@ model User {
   role           SystemRole @default(ENGINEER)
   
   // RBAC Array: Granular system permissions stored as strings
-  permissions    String[]   
+  permissions    String[]
   
   profileImage   String?
   bio            String?    @db.Text
