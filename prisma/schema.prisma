@@ -78,6 +78,7 @@ model User {
   activities     Activity[]
   uploadedDocs   Document[]
   messages       Message[]
+  requestedMeetings Meeting[]
 }
 
 model Lead {
@@ -151,6 +152,23 @@ model Project {
   invoices       Invoice[]
   messages       Message[]
   milestones     Milestone[]
+  meetings       Meeting[]
+}
+
+model Meeting {
+  id            String   @id @default(uuid())
+  projectId     String
+  project       Project  @relation(fields: [projectId], references: [id])
+  requestedById String
+  requestedBy   User     @relation(fields: [requestedById], references: [id])
+  purpose       String
+  notes         String?  @db.Text
+  scheduledFor  DateTime
+  status        String   @default("REQUESTED") // REQUESTED, APPROVED, CANCELLED, COMPLETED
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([projectId, scheduledFor])
 }
 
 model Milestone {

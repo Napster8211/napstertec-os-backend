@@ -6,6 +6,13 @@ const jwt = require('jsonwebtoken');
 const { normalizeContactPayload, validateContactPayload } = require('./lib/contactLead');
 const { TICKET_STATUSES, buildLeadCreate, buildLeadUpdate } = require('./lib/leadUpdates');
 const { writeAudit } = require('./lib/audit');
+const {
+    buildMeetingRequest,
+    meetingStatusFromBody,
+    validateDocumentUpload,
+    parseDataUrl,
+    isHttpUrl
+} = require('./lib/clientPortal');
 
 // --- PRISMA 7 CLOUD ADAPTER SETUP ---
 const { Pool } = require('pg');
@@ -85,6 +92,35 @@ const ensureLeadSchema = async () => {
             END IF;
         END $$;
     `);
+
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS "Meeting" (
+            "id" TEXT NOT NULL,
+            "projectId" TEXT NOT NULL,
+            "requestedById" TEXT NOT NULL,
+            "purpose" TEXT NOT NULL,
+            "notes" TEXT,
+            "scheduledFor" TIMESTAMP(3) NOT NULL,
+            "status" TEXT NOT NULL DEFAULT 'REQUESTED',
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "updatedAt" TIMESTAMP(3) NOT NULL,
+            CONSTRAINT "Meeting_pkey" PRIMARY KEY ("id")
+        );
+
+        CREATE INDEX IF NOT EXISTS "Meeting_projectId_scheduledFor_idx"
+            ON "Meeting"("projectId", "scheduledFor");
+
+        DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'Meeting_projectId_fkey') THEN
+                ALTER TABLE "Meeting" ADD CONSTRAINT "Meeting_projectId_fkey"
+                    FOREIGN KEY ("projectId") REFERENCES "Project"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'Meeting_requestedById_fkey') THEN
+                ALTER TABLE "Meeting" ADD CONSTRAINT "Meeting_requestedById_fkey"
+                    FOREIGN KEY ("requestedById") REFERENCES "User"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+            END IF;
+        END $$;
+    `);
 };
 
 // --- SYSTEM MIDDLEWARE ---
@@ -100,6 +136,8 @@ app.use(cors({
         return callback(new Error('Origin not allowed by CORS'));
     }
 }));
+// Client document uploads carry a base64 data URL (up to 5 MB decoded).
+app.use('/api/client/documents', express.json({ limit: '8mb' }));
 app.use(express.json({ limit: '50kb' }));
 app.set('trust proxy', 1);
 
@@ -536,8 +574,9 @@ app.get('/api/audit', async (req, res) => {
     if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized access' });
 
     try {
-        const token = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
-        if (token.role !== 'EXECUTIVE_TECHNICAL_DIRECTOR') {
+        const token = authHeader.split(' ')[1];
+        const jwtToken = jwt.verify(token, JWT_SECRET);
+        if (jwtToken.role !== 'EXECUTIVE_TECHNICAL_DIRECTOR') {
             return res.status(403).json({ error: 'Insufficient clearance.' });
         }
 
@@ -645,19 +684,210 @@ app.get('/api/client/project', async (req, res) => {
                 lead: { select: { companyName: true, contactPerson: true } },
                 team: { select: { fullName: true, role: true, profileImage: true } },
                 activities: { orderBy: { timestamp: 'desc' } },
-                documents: { orderBy: { createdAt: 'desc' }, include: { uploadedBy: { select: { fullName: true } } } },
+                documents: {
+                    orderBy: { createdAt: 'desc' },
+                    select: { id: true, fileName: true, fileType: true, createdAt: true, uploadedBy: { select: { fullName: true } } }
+                },
                 invoices: { orderBy: { issueDate: 'desc' } },
                 milestones: { orderBy: { dueDate: 'asc' } },
-                messages: { orderBy: { createdAt: 'asc' }, include: { sender: { select: { fullName: true, role: true } } } }
+                messages: { orderBy: { createdAt: 'asc' }, include: { sender: { select: { id: true, fullName: true, role: true } } } },
+                meetings: {
+                    orderBy: { scheduledFor: 'asc' },
+                    include: { requestedBy: { select: { id: true, fullName: true, role: true } } }
+                }
             }
         });
 
-        res.json({ success: true, project });
+        // Do not send the stored base64 fileUrl to the portal; expose a download link instead.
+        const portalProject = project ? {
+            ...project,
+            documents: project.documents.map(doc => ({
+                ...doc,
+                downloadUrl: `/api/documents/${doc.id}/download`
+            }))
+        } : project;
+
+        res.json({ success: true, project: portalProject });
     } catch (err) {
         console.error("[BACKEND] ❌ Client Portal Error:", err.message);
         res.status(500).json({ error: "Failed to load client telemetry." });
     }
 });
+
+// --- CLIENT PORTAL HELPERS ---
+// Raw JWT + live-user check used by the /api/client/* routes.
+const requireClient = async (req, res, next) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized access' });
+    try {
+        const decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+        const user = await prisma.user.findUnique({ where: { id: decoded.userId } });
+        if (!user || !user.isActive || user.role !== 'CLIENT') {
+            return res.status(403).json({ error: 'Restricted: Client clearance required.' });
+        }
+        req.user = user;
+        next();
+    } catch (err) {
+        return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+};
+const findClientProject = user => prisma.project.findFirst({ where: { lead: { email: user.email } } });
+const staffOnly = requireRole(r => r !== 'CLIENT');
+
+// --- CLIENT MEETINGS ---
+app.post('/api/client/meetings', requireClient, run(async (req, res) => {
+    const parsed = buildMeetingRequest(req.body);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+    const project = await findClientProject(req.user);
+    if (!project) return res.status(400).json({ error: 'No project is linked to this client account.' });
+
+    const meeting = await prisma.meeting.create({
+        data: { ...parsed.data, projectId: project.id, requestedById: req.user.id },
+        include: { requestedBy: { select: { id: true, fullName: true, role: true } } }
+    });
+    await writeAudit(prisma, {
+        action: 'MEETING_REQUESTED',
+        userId: req.user.id,
+        metadata: { meetingId: meeting.id, projectId: project.id, scheduledFor: meeting.scheduledFor }
+    });
+    res.json({ success: true, meeting });
+}));
+
+app.get('/api/client/meetings', requireClient, run(async (req, res) => {
+    const project = await findClientProject(req.user);
+    if (!project) return res.json({ success: true, meetings: [] });
+
+    const meetings = await prisma.meeting.findMany({
+        where: { projectId: project.id },
+        orderBy: { scheduledFor: 'asc' },
+        include: { requestedBy: { select: { id: true, fullName: true, role: true } } }
+    });
+    res.json({ success: true, meetings });
+}));
+
+app.get('/api/projects/:id/meetings', staffOnly, run(async (req, res) => {
+    const project = await prisma.project.findUnique({ where: { id: req.params.id }, select: { id: true } });
+    if (!project) return res.status(404).json({ error: 'Project not found.' });
+
+    const meetings = await prisma.meeting.findMany({
+        where: { projectId: project.id },
+        orderBy: { scheduledFor: 'asc' },
+        include: { requestedBy: { select: { id: true, fullName: true, role: true } } }
+    });
+    res.json({ success: true, meetings });
+}));
+
+app.patch('/api/meetings/:id', staffOnly, run(async (req, res) => {
+    const parsed = meetingStatusFromBody(req.body);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+    const existing = await prisma.meeting.findUnique({
+        where: { id: req.params.id },
+        select: { id: true, status: true, projectId: true }
+    });
+    if (!existing) return res.status(404).json({ error: 'Meeting not found.' });
+
+    const meeting = await prisma.meeting.update({
+        where: { id: existing.id },
+        data: { status: parsed.status },
+        include: { requestedBy: { select: { id: true, fullName: true, role: true } } }
+    });
+    await writeAudit(prisma, {
+        action: 'MEETING_UPDATED',
+        userId: req.user.id,
+        metadata: { meetingId: meeting.id, projectId: meeting.projectId, from: existing.status, to: parsed.status }
+    });
+    res.json({ success: true, meeting });
+}));
+
+// --- CLIENT DOCUMENT UPLOAD & DOWNLOAD ---
+app.post('/api/client/documents', requireClient, run(async (req, res) => {
+    const parsed = validateDocumentUpload(req.body);
+    if (parsed.error) return res.status(parsed.status || 400).json({ error: parsed.error });
+
+    const project = await findClientProject(req.user);
+    if (!project) return res.status(400).json({ error: 'No project is linked to this client account.' });
+
+    const document = await prisma.document.create({
+        data: {
+            fileName: parsed.fileName,
+            fileUrl: parsed.dataUrl,
+            fileType: parsed.fileType,
+            projectId: project.id,
+            uploadedById: req.user.id
+        },
+        include: { uploadedBy: { select: { fullName: true } } }
+    });
+    await writeAudit(prisma, {
+        action: 'DOCUMENT_UPLOADED',
+        userId: req.user.id,
+        metadata: { documentId: document.id, projectId: project.id, fileName: document.fileName, fileType: document.fileType }
+    });
+
+    res.json({
+        success: true,
+        document: {
+            id: document.id,
+            fileName: document.fileName,
+            fileType: document.fileType,
+            projectId: document.projectId,
+            uploadedById: document.uploadedById,
+            createdAt: document.createdAt,
+            uploadedBy: document.uploadedBy,
+            downloadUrl: `/api/documents/${document.id}/download`
+        }
+    });
+}));
+
+app.get('/api/documents/:id/download', requireRole(() => true), run(async (req, res) => {
+    const document = await prisma.document.findUnique({ where: { id: req.params.id } });
+    if (!document) return res.status(404).json({ error: 'Document not found.' });
+
+    if (isHttpUrl(document.fileUrl)) return res.redirect(document.fileUrl);
+
+    const parsed = parseDataUrl(document.fileUrl);
+    if (!parsed) return res.status(404).json({ error: 'Document file not available.' });
+
+    const safeName = String(document.fileName || 'download').replace(/[\r\n"]/g, '').trim() || 'download';
+    const asciiName = safeName.replace(/[^\x20-\x7E]/g, '_');
+    res.setHeader('Content-Type', parsed.mime);
+    res.setHeader('Content-Disposition', `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+    res.setHeader('Content-Length', parsed.buffer.length);
+    res.send(parsed.buffer);
+}));
+
+// --- CLIENT MESSAGES (TEAM SIDE) ---
+app.get('/api/projects/:id/messages', staffOnly, run(async (req, res) => {
+    const project = await prisma.project.findUnique({ where: { id: req.params.id }, select: { id: true } });
+    if (!project) return res.status(404).json({ error: 'Project not found.' });
+
+    const messages = await prisma.message.findMany({
+        where: { projectId: project.id },
+        orderBy: { createdAt: 'asc' },
+        include: { sender: { select: { id: true, fullName: true, role: true } } }
+    });
+    res.json({ success: true, messages });
+}));
+
+app.post('/api/projects/:id/messages', staffOnly, run(async (req, res) => {
+    const content = typeof req.body.content === 'string' ? req.body.content.trim() : '';
+    if (!content) return res.status(400).json({ error: 'Message content is required.' });
+
+    const project = await prisma.project.findUnique({ where: { id: req.params.id }, select: { id: true } });
+    if (!project) return res.status(404).json({ error: 'Project not found.' });
+
+    const message = await prisma.message.create({
+        data: { content: content.slice(0, 4000), projectId: project.id, senderId: req.user.id },
+        include: { sender: { select: { id: true, fullName: true, role: true } } }
+    });
+    await writeAudit(prisma, {
+        action: 'MESSAGE_SENT',
+        userId: req.user.id,
+        metadata: { messageId: message.id, projectId: project.id }
+    });
+    res.json({ success: true, message });
+}));
 
 // ==========================================
 // --- MODULE 6: SUPPORT MATRIX (TICKETING) ---
@@ -671,19 +901,35 @@ app.post('/api/client/tickets', async (req, res) => {
         const token = authHeader.split(' ')[1];
         const decoded = jwt.verify(token, JWT_SECRET);
         
-        const { subject, description, priority, projectId } = req.body;
-        if (!subject || !description || !projectId) return res.status(400).json({ error: "Missing required ticket data." });
+        const user = await prisma.user.findUnique({
+            where: { id: decoded.userId },
+            select: { id: true, email: true, role: true, isActive: true }
+        });
+        if (!user || !user.isActive) return res.status(403).json({ error: "Insufficient clearance." });
+
+        const { subject, description, priority } = req.body;
+        if (!subject || !description) return res.status(400).json({ error: "Missing required ticket data." });
+
+        let projectId = typeof req.body.projectId === 'string' ? req.body.projectId.trim() : '';
+        if (user.role === 'CLIENT') {
+            const project = await findClientProject(user);
+            if (!project) return res.status(400).json({ error: "No project is linked to this client account." });
+            if (projectId && projectId !== project.id) return res.status(403).json({ error: "You can only create tickets on your own project." });
+            projectId = project.id;
+        } else if (!projectId) {
+            return res.status(400).json({ error: "Missing required ticket data." });
+        }
 
         const newTicket = await prisma.ticket.create({
             data: {
                 subject, description, priority: priority || 'NORMAL',
-                client: { connect: { id: decoded.userId } },
+                client: { connect: { id: user.id } },
                 project: { connect: { id: projectId } }
             }
         });
         await writeAudit(prisma, {
             action: 'TICKET_CREATED',
-            userId: decoded.userId,
+            userId: user.id,
             metadata: { ticketId: newTicket.id, projectId, status: newTicket.status }
         });
 
@@ -703,6 +949,15 @@ const ticketInclude = {
     }
 };
 const supportRole = requireRole(r => r !== 'CLIENT');
+
+app.get('/api/client/tickets', requireClient, run(async (req, res) => {
+    const tickets = await prisma.ticket.findMany({
+        where: { clientId: req.user.id },
+        orderBy: { createdAt: 'desc' },
+        include: ticketInclude
+    });
+    res.json({ success: true, tickets });
+}));
 
 const ticketStatusFromBody = (body = {}) => {
     const status = typeof body.status === 'string' ? body.status.trim() : '';
@@ -838,32 +1093,33 @@ app.post('/api/support/tickets/:id/messages', supportRole, run(async (req, res) 
 // --- MODULE 7: ENTERPRISE DATA (MESSAGES) ---
 // ==========================================
 
-app.post('/api/client/messages', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: "Unauthorized access" });
+app.post('/api/client/messages', requireClient, run(async (req, res) => {
+    const content = typeof req.body.content === 'string' ? req.body.content.trim() : '';
+    const projectId = typeof req.body.projectId === 'string' ? req.body.projectId.trim() : '';
+    if (!content || !projectId) return res.status(400).json({ error: "Missing message content." });
 
-    try {
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        
-        const { content, projectId } = req.body;
-        if (!content || !projectId) return res.status(400).json({ error: "Missing message content." });
-
-        const newMessage = await prisma.message.create({
-            data: {
-                content,
-                project: { connect: { id: projectId } },
-                sender: { connect: { id: decoded.userId } }
-            },
-            include: { sender: { select: { fullName: true, role: true } } }
-        });
-
-        res.json({ success: true, message: newMessage });
-    } catch (err) {
-        console.error("[BACKEND] ❌ Message Creation Error:", err.message);
-        res.status(500).json({ error: "Failed to send message." });
+    // A client can only post on the project linked to their own account.
+    const project = await findClientProject(req.user);
+    if (!project || project.id !== projectId) {
+        return res.status(403).json({ error: "You can only send messages on your own project." });
     }
-});
+
+    const newMessage = await prisma.message.create({
+        data: {
+            content: content.slice(0, 4000),
+            project: { connect: { id: projectId } },
+            sender: { connect: { id: req.user.id } }
+        },
+        include: { sender: { select: { fullName: true, role: true } } }
+    });
+    await writeAudit(prisma, {
+        action: 'MESSAGE_SENT',
+        userId: req.user.id,
+        metadata: { messageId: newMessage.id, projectId }
+    });
+
+    res.json({ success: true, message: newMessage });
+}));
 
 // ==========================================
 // --- MODULE 8: CLIENT MANAGEMENT ---
@@ -922,6 +1178,15 @@ app.get('/clients', async (req, res) => {
         console.error("[BACKEND] ❌ Base Client Fetch Error:", err.message);
         res.status(500).json({ error: "Internal Server Error while fetching clients on base route." });
     }
+});
+
+// --- REQUEST ERROR HANDLING ---
+// Return JSON (not HTML) when a body exceeds its parser limit.
+app.use((err, req, res, next) => {
+    if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+        return res.status(413).json({ error: 'File is too large. Maximum size is 5 MB.' });
+    }
+    return next(err);
 });
 
 // --- SERVER INITIALIZATION ---
