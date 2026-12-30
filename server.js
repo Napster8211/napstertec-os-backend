@@ -176,7 +176,7 @@ app.use(express.json({ limit: '50kb' }));
 app.set('trust proxy', 1);
 
 // Auth middleware: verifies the JWT, then loads the live user from Postgres.
-const { requireAuth, requirePermission, requireClient } = createAuth(prisma, JWT_SECRET);
+const { requireAuth, requirePermission, requireAnyPermission, requireClient } = createAuth(prisma, JWT_SECRET);
 
 // --- PUBLIC PORTFOLIO ---
 const director = requirePermission('manage_portfolio');
@@ -618,7 +618,7 @@ app.get('/api/audit', requirePermission('view_audit'), async (req, res) => {
 // --- MODULE 4: PROJECT EXECUTION MATRIX ---
 // ==========================================
 
-app.get('/api/projects', requirePermission('manage_projects'), async (req, res) => {
+app.get('/api/projects', requireAnyPermission(['manage_projects', 'manage_client_communication']), async (req, res) => {
     try {
         const projects = await prisma.project.findMany({
             orderBy: { updatedAt: 'desc' },
@@ -750,7 +750,7 @@ app.get('/api/client/meetings', requireClient, run(async (req, res) => {
     res.json({ success: true, meetings });
 }));
 
-app.get('/api/projects/:id/meetings', requirePermission('manage_projects'), run(async (req, res) => {
+app.get('/api/projects/:id/meetings', requirePermission('manage_client_communication'), run(async (req, res) => {
     const project = await prisma.project.findUnique({ where: { id: req.params.id }, select: { id: true } });
     if (!project) return res.status(404).json({ error: 'Project not found.' });
 
@@ -762,7 +762,7 @@ app.get('/api/projects/:id/meetings', requirePermission('manage_projects'), run(
     res.json({ success: true, meetings });
 }));
 
-app.patch('/api/meetings/:id', requirePermission('manage_projects'), run(async (req, res) => {
+app.patch('/api/meetings/:id', requirePermission('manage_client_communication'), run(async (req, res) => {
     const parsed = meetingStatusFromBody(req.body);
     if (parsed.error) return res.status(400).json({ error: parsed.error });
 
@@ -842,7 +842,7 @@ app.get('/api/documents/:id/download', requireAuth, run(async (req, res) => {
 }));
 
 // --- CLIENT MESSAGES (TEAM SIDE) ---
-app.get('/api/projects/:id/messages', requirePermission('manage_projects'), run(async (req, res) => {
+app.get('/api/projects/:id/messages', requirePermission('manage_client_communication'), run(async (req, res) => {
     const project = await prisma.project.findUnique({ where: { id: req.params.id }, select: { id: true } });
     if (!project) return res.status(404).json({ error: 'Project not found.' });
 
@@ -854,7 +854,7 @@ app.get('/api/projects/:id/messages', requirePermission('manage_projects'), run(
     res.json({ success: true, messages });
 }));
 
-app.post('/api/projects/:id/messages', requirePermission('manage_projects'), run(async (req, res) => {
+app.post('/api/projects/:id/messages', requirePermission('manage_client_communication'), run(async (req, res) => {
     const content = typeof req.body.content === 'string' ? req.body.content.trim() : '';
     if (!content) return res.status(400).json({ error: 'Message content is required.' });
 
