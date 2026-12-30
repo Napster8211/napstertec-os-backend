@@ -1,0 +1,51 @@
+name: Patch server routes
+on:
+  push:
+    branches:
+      - feat/cco-client-communication
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/cco-client-communication
+      - name: Patch server.js
+        run: |
+          python3 - <<'EOF'
+p = 'server.js'
+s = open(p).read()
+orig = s
+s = s.replace(
+  "const { requireAuth, requirePermission, requireClient } = createAuth(prisma, JWT_SECRET);",
+  "const { requireAuth, requirePermission, requireAnyPermission, requireClient } = createAuth(prisma, JWT_SECRET);"
+)
+s = s.replace(
+  "app.get('/api/projects', requirePermission('manage_projects'), async (req, res) => {",
+  "app.get('/api/projects', requireAnyPermission(['manage_projects', 'manage_client_communication']), async (req, res) => {"
+)
+for route in [
+  "app.get('/api/projects/:id/meetings', requirePermission('manage_projects'),",
+  "app.patch('/api/meetings/:id', requirePermission('manage_projects'),",
+  "app.get('/api/projects/:id/messages', requirePermission('manage_projects'),",
+  "app.post('/api/projects/:id/messages', requirePermission('manage_projects'),",
+]:
+  assert route in orig, route
+  s = s.replace(route, route.replace("requirePermission('manage_projects')", "requirePermission('manage_client_communication')"))
+if s != orig:
+  open(p, 'w').write(s)
+  print('patched')
+else:
+  print('no change')
+EOF
+      - name: Commit patch
+        run: |
+          if ! git diff --quiet; then
+            git config user.name Freebuff
+            git config user.email noreply@freebuff.com
+            git add server.js
+            git commit -m "Use manage_client_communication for client messages and meetings [skip ci]"
+            git push
+          fi
