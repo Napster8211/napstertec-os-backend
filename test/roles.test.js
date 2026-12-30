@@ -24,7 +24,8 @@ const ALL_STAFF_PERMISSIONS = [
   'manage_projects',
   'manage_support',
   'manage_finance',
-  'view_analytics'
+  'view_analytics',
+  'manage_client_communication'
 ];
 
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -33,13 +34,13 @@ test('role map matches the approved role-to-permission table', () => {
   assert.deepEqual(plain(ROLE_PERMISSIONS), {
     FOUNDER_CEO: ALL_STAFF_PERMISSIONS,
     FOUNDER_CTO: ALL_STAFF_PERMISSIONS,
-    FOUNDER_COO: ['manage_clients', 'manage_projects', 'manage_support', 'view_analytics'],
+    FOUNDER_COO: ['manage_clients', 'manage_projects', 'manage_support', 'view_analytics', 'manage_client_communication'],
     FOUNDER_CFO: ['manage_clients', 'manage_finance', 'view_analytics'],
-    FOUNDER_CCO: ['manage_leads', 'manage_clients', 'manage_support', 'manage_finance'],
+    FOUNDER_CCO: ['manage_leads', 'manage_clients', 'manage_support', 'manage_finance', 'manage_client_communication'],
     EXECUTIVE_TECHNICAL_DIRECTOR: ALL_STAFF_PERMISSIONS,
     BUSINESS_DEVELOPMENT: ['manage_leads', 'manage_clients', 'manage_support', 'manage_finance'],
     MARKETING: ['view_analytics'],
-    ENGINEER: ['manage_projects'],
+    ENGINEER: ['manage_projects', 'manage_client_communication'],
     CLIENT: ['view_projects']
   });
 });
@@ -91,6 +92,12 @@ test('founder roles get the expected permissions and nothing more', () => {
   assert.equal(hasPermission('FOUNDER_CCO', 'manage_finance'), true);
   assert.equal(hasPermission('FOUNDER_CCO', 'manage_projects'), false);
   assert.equal(hasPermission('FOUNDER_CCO', 'view_analytics'), false);
+  assert.equal(hasPermission('FOUNDER_CCO', 'manage_client_communication'), true);
+
+  assert.equal(hasPermission('FOUNDER_CFO', 'manage_client_communication'), false);
+  assert.equal(hasPermission('FOUNDER_CTO', 'manage_client_communication'), true);
+  assert.equal(hasPermission('FOUNDER_COO', 'manage_client_communication'), true);
+  assert.equal(hasPermission('FOUNDER_CEO', 'manage_client_communication'), true);
 });
 
 test('legacy and support roles keep their scoped access', () => {
@@ -99,11 +106,15 @@ test('legacy and support roles keep their scoped access', () => {
   }
   assert.deepEqual(permissionsFor('BUSINESS_DEVELOPMENT'), ['manage_leads', 'manage_clients', 'manage_support', 'manage_finance']);
   assert.deepEqual(permissionsFor('MARKETING'), ['view_analytics']);
-  assert.deepEqual(permissionsFor('ENGINEER'), ['manage_projects']);
+  assert.deepEqual(permissionsFor('ENGINEER'), ['manage_projects', 'manage_client_communication']);
   assert.deepEqual(permissionsFor('CLIENT'), ['view_projects']);
   assert.equal(hasPermission('CLIENT', 'manage_team'), false);
   assert.equal(hasPermission('MARKETING', 'manage_projects'), false);
   assert.equal(hasPermission('ENGINEER', 'manage_leads'), false);
+  assert.equal(hasPermission('ENGINEER', 'manage_client_communication'), true);
+  assert.equal(hasPermission('BUSINESS_DEVELOPMENT', 'manage_client_communication'), false);
+  assert.equal(hasPermission('MARKETING', 'manage_client_communication'), false);
+  assert.equal(hasPermission('CLIENT', 'manage_client_communication'), false);
 });
 
 test('role helpers validate roles and return defensive copies', () => {
