@@ -104,6 +104,13 @@ test('founder permissions are enforced from the role map', async () => {
   assert.equal(await check('FOUNDER_CCO', 'manage_leads', true), true);
   assert.equal(await check('FOUNDER_CCO', 'manage_projects', false), true);
   assert.equal(await check('FOUNDER_CCO', 'manage_support', true), true);
+  assert.equal(await check('FOUNDER_CCO', 'manage_client_communication', true), true);
+  assert.equal(await check('FOUNDER_CFO', 'manage_client_communication', false), true);
+  assert.equal(await check('BUSINESS_DEVELOPMENT', 'manage_client_communication', false), true);
+  assert.equal(await check('MARKETING', 'manage_client_communication', false), true);
+  assert.equal(await check('CLIENT', 'manage_client_communication', false), true);
+  assert.equal(await check('ENGINEER', 'manage_client_communication', true), true);
+  assert.equal(await check('EXECUTIVE_TECHNICAL_DIRECTOR', 'manage_client_communication', true), true);
   assert.equal(await check('ENGINEER', 'manage_projects', true), true);
   assert.equal(await check('ENGINEER', 'manage_team', false), true);
   assert.equal(await check('MARKETING', 'view_analytics', true), true);
@@ -135,4 +142,48 @@ test('CLIENT stays confined to client routes', async () => {
   const blocked = await run(founderGuard, founderReq);
   assert.equal(blocked.res.statusCode, 403);
   assert.equal(blocked.res.body.error, 'Restricted: Client clearance required.');
+});
+
+test('requireAnyPermission allows any listed permission and keeps the guard paired with auth', async () => {
+  const canAccess = async (role, permissions, expected) => {
+    const { requireAnyPermission } = setup({ id: 'u1', role, isActive: true });
+    const [auth, guard] = requireAnyPermission(permissions);
+    const req = { headers: { authorization: `Bearer ${tokenFor('u1', role)}` } };
+    const authed = await run(auth, req);
+    if (!authed.nextCalled) return false;
+    const result = await run(guard, req);
+    return result.nextCalled === expected && (expected || result.res.statusCode === 403);
+  };
+
+  const projectList = ['manage_projects', 'manage_client_communication'];
+  assert.equal(await canAccess('FOUNDER_CCO', projectList, true), true);
+  assert.equal(await canAccess('ENGINEER', projectList, true), true);
+  assert.equal(await canAccess('FOUNDER_CFO', projectList, false), true);
+  assert.equal(await canAccess('BUSINESS_DEVELOPMENT', projectList, false), true);
+  assert.equal(await canAccess('MARKETING', projectList, false), true);
+  assert.equal(await canAccess('CLIENT', projectList, false), true);
+
+  const { requireAnyPermission } = setup(null);
+  const [auth, guard] = requireAnyPermission(projectList);
+  const result = await run(guard, { user: null });
+  assert.equal(result.res.statusCode, 403);
+  assert.equal(result.nextCalled, false);
+});
+
+test('communication routes use the new permission and project create/update stay on manage_projects', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+
+  for (const route of [
+    "app.get('/api/projects/:id/messages', requirePermission('manage_client_communication')",
+    "app.post('/api/projects/:id/messages', requirePermission('manage_client_communication')",
+    "app.get('/api/projects/:id/meetings', requirePermission('manage_client_communication')",
+    "app.patch('/api/meetings/:id', requirePermission('manage_client_communication')"
+  ]) {
+    assert.ok(server.includes(route), `missing route guard: ${route}`);
+  }
+  assert.ok(server.includes("app.get('/api/projects', requireAnyPermission(['manage_projects', 'manage_client_communication'])"));
+  assert.ok(server.includes("app.post('/api/projects', requirePermission('manage_projects')"));
+  assert.ok(server.includes("app.patch('/api/projects/:id', requirePermission('manage_projects')"));
 });
