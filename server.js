@@ -23,6 +23,7 @@ const {
 } = require('./lib/clientPortal');
 const { permissionsFor, isValidRole } = require('./lib/roles');
 const { createAuth } = require('./lib/auth');
+const { createFinanceRouter } = require('./lib/financeRoutes');
 
 // --- PRISMA 7 CLOUD ADAPTER SETUP ---
 const { Pool } = require('pg');
@@ -150,6 +151,41 @@ const ensureLeadSchema = async () => {
             END IF;
             IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'User' AND column_name = 'photoData') THEN
                 ALTER TABLE "User" ADD COLUMN "photoData" TEXT;
+            END IF;
+        END $$;
+    `);
+
+    // Finance admin: contracts and their status enum. Invoices already exist.
+    await pool.query(`
+        DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'ContractStatus') THEN
+                CREATE TYPE "ContractStatus" AS ENUM ('DRAFT', 'SENT', 'SIGNED', 'ACTIVE', 'COMPLETED', 'CANCELLED');
+            END IF;
+        END $$;
+
+        CREATE TABLE IF NOT EXISTS "Contract" (
+            "id" TEXT NOT NULL,
+            "contractNumber" TEXT NOT NULL,
+            "title" TEXT NOT NULL,
+            "summary" TEXT,
+            "amount" DOUBLE PRECISION NOT NULL,
+            "status" "ContractStatus" NOT NULL DEFAULT 'DRAFT',
+            "startDate" TIMESTAMP(3),
+            "endDate" TIMESTAMP(3),
+            "documentUrl" TEXT,
+            "projectId" TEXT NOT NULL,
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "updatedAt" TIMESTAMP(3) NOT NULL,
+            CONSTRAINT "Contract_pkey" PRIMARY KEY ("id")
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS "Contract_contractNumber_key"
+            ON "Contract"("contractNumber");
+
+        DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'Contract_projectId_fkey') THEN
+                ALTER TABLE "Contract" ADD CONSTRAINT "Contract_projectId_fkey"
+                    FOREIGN KEY ("projectId") REFERENCES "Project"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
             END IF;
         END $$;
     `);
@@ -1130,6 +1166,16 @@ app.get('/clients', requirePermission('manage_clients'), async (req, res) => {
         res.status(500).json({ error: "Internal Server Error while fetching clients on base route." });
     }
 });
+
+// ==========================================
+// --- MODULE 9: FINANCE (INVOICES & CONTRACTS) ---
+// ==========================================
+
+app.use('/api', createFinanceRouter({
+    prisma,
+    auth: { requirePermission, requireAnyPermission },
+    writeAudit
+}));
 
 // --- REQUEST ERROR HANDLING ---
 // Return JSON (not HTML) when a body exceeds its parser limit.
