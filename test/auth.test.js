@@ -170,6 +170,52 @@ test('requireAnyPermission allows any listed permission and keeps the guard pair
   assert.equal(result.nextCalled, false);
 });
 
+test('lead list allows view_analytics roles while lead writes stay on manage_leads', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+
+  assert.ok(server.includes("app.get('/api/leads', requireAnyPermission(['manage_leads', 'view_analytics'])"));
+  assert.ok(server.includes("app.post('/api/leads', requirePermission('manage_leads')"));
+  assert.ok(server.includes("app.patch('/api/leads/:id', requirePermission('manage_leads')"));
+  assert.ok(server.includes("app.delete('/api/leads/:id', requirePermission('delete_leads')"));
+  assert.ok(server.includes("app.post('/api/leads/:id/activities', requirePermission('manage_leads')"));
+
+  const canUse = async (role, permissions, expected) => {
+    const { requireAnyPermission, requirePermission } = setup({ id: 'u1', role, isActive: true });
+    const guard = permissions.length > 1 ? requireAnyPermission(permissions) : requirePermission(permissions[0]);
+    const [auth, check] = guard;
+    const req = { headers: { authorization: `Bearer ${tokenFor('u1', role)}` } };
+    const authed = await run(auth, req);
+    if (!authed.nextCalled) return false;
+    const result = await run(check, req);
+    return result.nextCalled === expected && (expected || result.res.statusCode === 403);
+  };
+
+  const readPermissions = ['manage_leads', 'view_analytics'];
+  const writePermissions = ['manage_leads'];
+
+  // FOUNDER_COO has view_analytics: reads leads, cannot write them.
+  assert.equal(await canUse('FOUNDER_COO', readPermissions, true), true);
+  assert.equal(await canUse('FOUNDER_COO', writePermissions, false), true);
+
+  // Other view_analytics roles can also read leads.
+  assert.equal(await canUse('FOUNDER_CFO', readPermissions, true), true);
+  assert.equal(await canUse('FOUNDER_CFO', writePermissions, false), true);
+  assert.equal(await canUse('MARKETING', readPermissions, true), true);
+  assert.equal(await canUse('MARKETING', writePermissions, false), true);
+
+  // Roles with manage_leads are unchanged for reads and writes.
+  for (const role of ['FOUNDER_CCO', 'BUSINESS_DEVELOPMENT', 'FOUNDER_CEO', 'FOUNDER_CTO', 'EXECUTIVE_TECHNICAL_DIRECTOR']) {
+    assert.equal(await canUse(role, readPermissions, true), true);
+    assert.equal(await canUse(role, writePermissions, true), true);
+  }
+
+  // Roles without either permission cannot read or write leads.
+  assert.equal(await canUse('ENGINEER', readPermissions, false), true);
+  assert.equal(await canUse('CLIENT', readPermissions, false), true);
+});
+
 test('communication routes use the new permission and project create/update stay on manage_projects', () => {
   const fs = require('node:fs');
   const path = require('node:path');
