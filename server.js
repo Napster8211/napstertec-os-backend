@@ -529,7 +529,7 @@ app.delete('/api/team/:id', requirePermission('manage_team'), async (req, res) =
 // --- MODULE 3: CRM LEADS PIPELINE ---
 // ==========================================
 
-app.get('/api/leads', requirePermission('manage_leads'), async (req, res) => {
+app.get('/api/leads', requireAnyPermission(['manage_leads', 'view_analytics']), async (req, res) => {
     try {
         const leads = await prisma.lead.findMany({
             orderBy: { updatedAt: 'desc' },
