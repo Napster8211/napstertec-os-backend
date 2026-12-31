@@ -1,0 +1,32 @@
+name: Patch leads read guard
+on:
+  push:
+    branches:
+      - fix/leads-view-analytics-read
+    paths:
+      - .github/workflows/patch-leads-guard.yml
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update GET /api/leads guard
+        run: |
+          python3 - <<'EOF'
+          path = 'server.js'
+          text = open(path).read()
+          old = "app.get('/api/leads', requirePermission('manage_leads')"
+          new = "app.get('/api/leads', requireAnyPermission(['manage_leads', 'view_analytics'])"
+          if text.count(old) != 1:
+              raise SystemExit('expected exactly one match, got %d' % text.count(old))
+          open(path, 'w').write(text.replace(old, new))
+          EOF
+      - name: Commit and push
+        run: |
+          git config user.name "Freebuff"
+          git config user.email "cloud@freebuff.local"
+          git add server.js
+          git commit -m "Allow view_analytics roles to read the lead list"
+          git push
