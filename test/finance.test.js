@@ -418,6 +418,46 @@ test('invoice and contract endpoints require auth and check finance permissions'
   }
 });
 
+test('ENGINEER reads invoices and contracts but cannot change them; CLIENT gets 403', async (t) => {
+  const { request, close } = await startServer();
+  t.after(close);
+
+  const createdInvoice = await request('POST', '/api/invoices', {
+    user: 'cfo',
+    body: { projectId: 'p1', amount: 100, dueDate: '2099-01-01' }
+  });
+  assert.equal(createdInvoice.status, 200);
+  const createdContract = await request('POST', '/api/contracts', {
+    user: 'cfo',
+    body: { projectId: 'p1', title: 'Retainer', amount: 100 }
+  });
+  assert.equal(createdContract.status, 200);
+
+  const invoices = await request('GET', '/api/invoices', { user: 'engineer' });
+  assert.equal(invoices.status, 200);
+  assert.equal(invoices.body.invoices.length, 1);
+  assert.equal(invoices.body.invoices[0].id, createdInvoice.body.invoice.id);
+
+  const contracts = await request('GET', '/api/contracts', { user: 'engineer' });
+  assert.equal(contracts.status, 200);
+  assert.equal(contracts.body.contracts.length, 1);
+  assert.equal(contracts.body.contracts[0].id, createdContract.body.contract.id);
+
+  // Read only: writes stay on manage_finance.
+  assert.equal((await request('POST', '/api/invoices', { user: 'engineer', body: { projectId: 'p1', amount: 1, dueDate: '2099-01-02' } })).status, 403);
+  assert.equal((await request('PATCH', `/api/invoices/${createdInvoice.body.invoice.id}`, { user: 'engineer', body: { amount: 1 } })).status, 403);
+  assert.equal((await request('DELETE', `/api/invoices/${createdInvoice.body.invoice.id}`, { user: 'engineer' })).status, 403);
+  assert.equal((await request('POST', '/api/contracts', { user: 'engineer', body: { projectId: 'p1', title: 'X', amount: 1 } })).status, 403);
+  assert.equal((await request('PATCH', `/api/contracts/${createdContract.body.contract.id}`, { user: 'engineer', body: { title: 'X' } })).status, 403);
+  assert.equal((await request('DELETE', `/api/contracts/${createdContract.body.contract.id}`, { user: 'engineer' })).status, 403);
+
+  // Roles below the read guard get 403.
+  for (const user of ['client', 'marketing']) {
+    assert.equal((await request('GET', '/api/invoices', { user })).status, 403);
+    assert.equal((await request('GET', '/api/contracts', { user })).status, 403);
+  }
+});
+
 test('invoice endpoints create, list newest first, flag overdue, update and delete', async (t) => {
   const { request, close, prisma } = await startServer();
   t.after(close);

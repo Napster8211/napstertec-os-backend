@@ -181,6 +181,14 @@ test('lead list allows view_analytics roles while lead writes stay on manage_lea
   assert.ok(server.includes("app.delete('/api/leads/:id', requirePermission('delete_leads')"));
   assert.ok(server.includes("app.post('/api/leads/:id/activities', requirePermission('manage_leads')"));
 
+  // The lead list returns all leads (no owner filter), so MARKETING sees every lead.
+  const leadsRoute = server.slice(
+    server.indexOf("app.get('/api/leads'"),
+    server.indexOf("app.post('/api/leads'")
+  );
+  assert.ok(leadsRoute.includes('prisma.lead.findMany'));
+  assert.ok(!leadsRoute.includes('where:'), 'lead list must not filter rows by owner');
+
   const canUse = async (role, permissions, expected) => {
     const { requireAnyPermission, requirePermission } = setup({ id: 'u1', role, isActive: true });
     const guard = permissions.length > 1 ? requireAnyPermission(permissions) : requirePermission(permissions[0]);
@@ -199,7 +207,7 @@ test('lead list allows view_analytics roles while lead writes stay on manage_lea
   assert.equal(await canUse('FOUNDER_COO', readPermissions, true), true);
   assert.equal(await canUse('FOUNDER_COO', writePermissions, false), true);
 
-  // Other view_analytics roles can also read leads.
+  // Other view_analytics roles can also read all leads.
   assert.equal(await canUse('FOUNDER_CFO', readPermissions, true), true);
   assert.equal(await canUse('FOUNDER_CFO', writePermissions, false), true);
   assert.equal(await canUse('MARKETING', readPermissions, true), true);
@@ -214,6 +222,7 @@ test('lead list allows view_analytics roles while lead writes stay on manage_lea
   // Roles without either permission cannot read or write leads.
   assert.equal(await canUse('ENGINEER', readPermissions, false), true);
   assert.equal(await canUse('CLIENT', readPermissions, false), true);
+  assert.equal(await canUse('CLIENT', writePermissions, false), true);
 });
 
 test('communication routes use the new permission and project create/update stay on manage_projects', () => {
