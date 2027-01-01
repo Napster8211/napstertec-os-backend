@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const express = require('express');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
-const { createAuthRouter } = require('../lib/loginRoutes');
+const { createAuthRouter, resolveTokenLife } = require('../lib/loginRoutes');
+const { createLoginAlert } = require('../lib/loginAlert');
 const { createLoginThrottle, MAX_FAILED_ATTEMPTS, BLOCK_MINUTES } = require('../lib/loginThrottle');
 const { createTwoFactorService } = require('../lib/twoFactor');
 const { createMailer, RESEND_ENDPOINT } = require('../lib/mailer');
@@ -38,10 +39,17 @@ function memoryChallengeStore() {
 
 function fakeMailer({ fail = false } = {}) {
   const sent = [];
+  const emails = [];
   return {
     sent,
+    emails,
     fail,
     isConfigured: () => true,
+    async sendEmail(message) {
+      if (this.fail) throw new Error('mail down');
+      emails.push(message);
+      return true;
+    },
     async sendCode(message) {
       if (this.fail) throw new Error('mail down');
       sent.push(message);
@@ -80,7 +88,7 @@ function createFakePrisma() {
   };
 }
 
-async function startServer({ twoFactorEnabled = false, mailer = fakeMailer() } = {}) {
+async function startServer({ twoFactorEnabled = false, mailer = fakeMailer(), tokenLife, alertConfig } = {}) {
   let clock = new Date('2027-01-01T10:00:00.000Z').getTime();
   const now = () => new Date(clock);
   const prisma = createFakePrisma();
@@ -93,6 +101,15 @@ async function startServer({ twoFactorEnabled = false, mailer = fakeMailer() } =
     enabled: twoFactorEnabled,
     now
   });
+  const loginAlert = alertConfig
+    ? createLoginAlert({
+      store: throttleStore,
+      mailer,
+      founderEmail: alertConfig.founderEmail || 'founder@example.com',
+      threshold: alertConfig.threshold || 3,
+      now
+    })
+    : undefined;
 
   const app = express();
   app.set('trust proxy', true);
@@ -102,6 +119,8 @@ async function startServer({ twoFactorEnabled = false, mailer = fakeMailer() } =
     jwtSecret: SECRET,
     throttle,
     twoFactor,
+    loginAlert,
+    tokenLife,
     writeAudit,
     now
   }));
@@ -134,7 +153,7 @@ async function startServer({ twoFactorEnabled = false, mailer = fakeMailer() } =
 const SIGN_IN = '/api/auth/login';
 const VERIFY = '/api/auth/login/verify';
 
-test('staff and client sign-in still works and keeps a 12 hour token', async (t) => {
+test('staff and client sign-in still works and keeps an 8 hour token by default', async (t) => {
   const { request, close, prisma } = await startServer();
   t.after(close);
 
@@ -146,10 +165,23 @@ test('staff and client sign-in still works and keeps a 12 hour token', async (t)
     assert.equal(result.body.requires2fa, undefined);
     const decoded = jwt.verify(result.body.token, SECRET);
     assert.equal(decoded.role, role);
-    assert.equal(decoded.exp - decoded.iat, 12 * 60 * 60);
+    assert.equal(decoded.exp - decoded.iat, 8 * 60 * 60);
   }
 
   assert.ok(prisma.auditLogs.some(log => log.action === 'LOGIN_SUCCESS' && log.userId === 'engineer'));
+});
+
+test('the token lifetime comes from JWT_EXPIRES_IN and defaults to 8 hours', async (t) => {
+  assert.equal(resolveTokenLife({}), '8h');
+  assert.equal(resolveTokenLife({ JWT_EXPIRES_IN: '  ' }), '8h');
+  assert.equal(resolveTokenLife({ JWT_EXPIRES_IN: '30m' }), '30m');
+
+  const { request, close } = await startServer({ tokenLife: '30m' });
+  t.after(close);
+  const result = await request(SIGN_IN, { email: 'engineer@example.com', password: PASSWORD });
+  assert.equal(result.status, 200);
+  const decoded = jwt.verify(result.body.token, SECRET);
+  assert.equal(decoded.exp - decoded.iat, 30 * 60);
 });
 
 test('5 wrong passwords block the email for 15 minutes, then sign-in works again', async (t) => {
@@ -255,7 +287,7 @@ test('a correct sign-in clears the failed count for that email', async (t) => {
   assert.equal(stillOk.status, 200);
 });
 
-test('when the email step is off, founder sign-in works with the normal 12 hour token', async (t) => {
+test('when the email step is off, founder sign-in works with the normal 8 hour token', async (t) => {
   const { request, close, mailer } = await startServer({ twoFactorEnabled: false });
   t.after(close);
 
@@ -264,7 +296,7 @@ test('when the email step is off, founder sign-in works with the normal 12 hour 
     assert.equal(result.status, 200);
     assert.equal(result.body.requires2fa, undefined);
     const decoded = jwt.verify(result.body.token, SECRET);
-    assert.equal(decoded.exp - decoded.iat, 12 * 60 * 60);
+    assert.equal(decoded.exp - decoded.iat, 8 * 60 * 60);
   }
   assert.equal(mailer.sent.length, 0);
 });
@@ -308,7 +340,7 @@ test('founder sign-in needs the emailed 6 digit code, which works once and limit
   const decoded = jwt.verify(verified.body.token, SECRET);
   assert.equal(decoded.userId, 'ceo');
   assert.equal(decoded.role, 'FOUNDER_CEO');
-  assert.equal(decoded.exp - decoded.iat, 12 * 60 * 60);
+  assert.equal(decoded.exp - decoded.iat, 8 * 60 * 60);
   assert.ok(prisma.auditLogs.some(log => log.action === 'LOGIN_2FA_CHALLENGE' && log.userId === 'ceo'));
   assert.ok(prisma.auditLogs.some(log => log.action === 'LOGIN_SUCCESS' && log.metadata.method === 'PASSWORD_2FA'));
 
@@ -350,6 +382,56 @@ test('a founder sign-in is refused when the code email cannot be sent', async (t
   // The unsent code is marked as used, so it cannot be used later.
   const challenge = [...challengeStore.rows.values()][0];
   assert.ok(challenge.usedAt);
+});
+
+test('repeated blocks send one founder alert email and then rate limit it', async (t) => {
+  const mailer = fakeMailer();
+  const { request, close, advance } = await startServer({
+    mailer,
+    alertConfig: { founderEmail: 'founder@example.com', threshold: 3 }
+  });
+  t.after(close);
+
+  // Five wrong passwords create the first LOGIN_BLOCKED event.
+  for (let i = 0; i < MAX_FAILED_ATTEMPTS; i += 1) {
+    await request(SIGN_IN, { email: 'engineer@example.com', password: 'wrong' }, { ip: '10.9.0.1' });
+  }
+  assert.equal(mailer.emails.length, 0);
+
+  // Two more blocked attempts reach the threshold of three events.
+  assert.equal((await request(SIGN_IN, { email: 'engineer@example.com', password: 'wrong' }, { ip: '10.9.0.1' })).status, 429);
+  assert.equal(mailer.emails.length, 0);
+  assert.equal((await request(SIGN_IN, { email: 'engineer@example.com', password: 'wrong' }, { ip: '10.9.0.1' })).status, 429);
+  assert.equal(mailer.emails.length, 1);
+  assert.equal(mailer.emails[0].to, 'founder@example.com');
+  assert.match(mailer.emails[0].subject, /security alert/i);
+
+  // More blocked attempts do not spam the founder.
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal((await request(SIGN_IN, { email: 'engineer@example.com', password: 'wrong' }, { ip: '10.9.0.1' })).status, 429);
+  }
+  assert.equal(mailer.emails.length, 1);
+
+  // After the alert cooldown and the login block window, a new burst alerts again.
+  advance(60 * 60 * 1000 + 1000);
+  for (let i = 0; i < MAX_FAILED_ATTEMPTS; i += 1) {
+    await request(SIGN_IN, { email: 'engineer@example.com', password: 'wrong' }, { ip: '10.9.0.2' });
+  }
+  await request(SIGN_IN, { email: 'engineer@example.com', password: 'wrong' }, { ip: '10.9.0.2' });
+  await request(SIGN_IN, { email: 'engineer@example.com', password: 'wrong' }, { ip: '10.9.0.2' });
+  assert.equal(mailer.emails.length, 2);
+});
+
+test('an alert email failure does not change the blocked sign-in response', async (t) => {
+  const mailer = fakeMailer({ fail: true });
+  const { request, close } = await startServer({ mailer, alertConfig: { threshold: 1 } });
+  t.after(close);
+
+  for (let i = 0; i < MAX_FAILED_ATTEMPTS; i += 1) {
+    await request(SIGN_IN, { email: 'engineer@example.com', password: 'wrong' }, { ip: '10.9.1.1' });
+  }
+  const blocked = await request(SIGN_IN, { email: 'engineer@example.com', password: 'wrong' }, { ip: '10.9.1.1' });
+  assert.equal(blocked.status, 429);
 });
 
 test('the mailer uses Resend settings and stays off without them', async () => {
