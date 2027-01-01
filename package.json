@@ -5,7 +5,8 @@
   "main": "server.js",
   "scripts": {
     "test": "node --test",
-    "start": "node server.js"
+    "start": "node server.js",
+    "reprocess-team-photos": "node scripts/reprocess-team-photos.js"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.8.0",
@@ -19,6 +20,7 @@
     "helmet": "^7.1.0",
     "jsonwebtoken": "^9.0.3",
     "pg": "^8.21.0",
-    "prisma": "^7.8.0"
+    "prisma": "^7.8.0",
+    "sharp": "^0.35.6"
   }
 }
