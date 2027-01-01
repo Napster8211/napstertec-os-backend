@@ -24,6 +24,16 @@ const {
 const { preparePhotoDataUrl } = require('./lib/teamPhoto');
 const { permissionsFor, isValidRole } = require('./lib/roles');
 const { createAuth } = require('./lib/auth');
+const { createAuthRouter } = require('./lib/loginRoutes');
+const { createLoginThrottle } = require('./lib/loginThrottle');
+const { createSecurityStore } = require('./lib/securityStore');
+const { createTwoFactorService } = require('./lib/twoFactor');
+const { createMailer } = require('./lib/mailer');
+const {
+    SUPER_ADMIN_ROLE,
+    founderRoleChangeError,
+    lastSuperAdminError
+} = require('./lib/founderSecurity');
 const { createFinanceRouter } = require('./lib/financeRoutes');
 const { createOriginChecker, CORS_ORIGIN_DENIED } = require('./lib/cors');
 const {
@@ -197,6 +207,31 @@ const ensureLeadSchema = async () => {
             END IF;
         END $$;
     `);
+
+    // Login attempt limit counters and founder sign-in codes.
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS "LoginThrottle" (
+            "key" TEXT NOT NULL,
+            "failedCount" INTEGER NOT NULL DEFAULT 0,
+            "windowStartedAt" TIMESTAMP(3) NOT NULL,
+            "blockedUntil" TIMESTAMP(3),
+            CONSTRAINT "LoginThrottle_pkey" PRIMARY KEY ("key")
+        );
+
+        CREATE TABLE IF NOT EXISTS "LoginChallenge" (
+            "id" TEXT NOT NULL,
+            "userId" TEXT NOT NULL,
+            "email" TEXT NOT NULL,
+            "codeHash" TEXT NOT NULL,
+            "expiresAt" TIMESTAMP(3) NOT NULL,
+            "attempts" INTEGER NOT NULL DEFAULT 0,
+            "usedAt" TIMESTAMP(3),
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "LoginChallenge_pkey" PRIMARY KEY ("id")
+        );
+
+        CREATE INDEX IF NOT EXISTS "LoginChallenge_userId_idx" ON "LoginChallenge"("userId");
+    `);
 };
 
 // --- SYSTEM MIDDLEWARE ---
@@ -216,6 +251,17 @@ app.set('trust proxy', 1);
 
 // Auth middleware: verifies the JWT, then loads the live user from Postgres.
 const { requireAuth, requirePermission, requireAnyPermission, requireClient } = createAuth(prisma, JWT_SECRET);
+
+// Login attempt limit and founder sign-in codes, stored in PostgreSQL.
+const securityStore = createSecurityStore(pool);
+const loginThrottle = createLoginThrottle({ store: securityStore.throttle });
+const mailer = createMailer(process.env);
+// The founder email step is off unless it is switched on and email is set.
+const twoFactor = createTwoFactorService({
+    store: securityStore.challenges,
+    mailer,
+    enabled: process.env.FOUNDER_2FA_ENABLED === 'true'
+});
 
 // --- PUBLIC PORTFOLIO ---
 const director = requirePermission('manage_portfolio');
@@ -308,41 +354,13 @@ app.post('/api/contact', run(async (req, res) => {
 // --- MODULE 1: AUTHENTICATION & SECURITY ---
 // ==========================================
 
-app.post('/api/auth/login', async (req, res) => {
-    try {
-        const { email, password } = req.body;
-        const user = await prisma.user.findUnique({ where: { email } });
-        
-        if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
-            await writeAudit(prisma, {
-                action: 'LOGIN_FAILED',
-                userId: user ? user.id : null,
-                metadata: { email }
-            });
-            return res.status(401).json({ error: "Invalid credentials" });
-        }
-
-        if (!user.isActive) {
-            await writeAudit(prisma, {
-                action: 'LOGIN_FAILED',
-                userId: user.id,
-                metadata: { email, reason: 'ACCOUNT_INACTIVE' }
-            });
-            return res.status(403).json({ error: "Account suspended. Contact system administrator." });
-        }
-
-        const token = jwt.sign({ userId: user.id, role: user.role }, JWT_SECRET, { expiresIn: '12h' });
-        await writeAudit(prisma, {
-            action: 'LOGIN_SUCCESS',
-            userId: user.id,
-            metadata: { role: user.role }
-        });
-        res.json({ success: true, token, role: user.role });
-    } catch (err) {
-        console.error("[BACKEND] ❌ Login Error:", err.message);
-        res.status(500).json({ error: "Internal server error" });
-    }
-});
+app.use('/api/auth', createAuthRouter({
+    prisma,
+    jwtSecret: JWT_SECRET,
+    throttle: loginThrottle,
+    twoFactor,
+    writeAudit
+}));
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
     const { id, fullName, email, role, permissions, isActive } = req.user;
@@ -424,6 +442,14 @@ app.post('/api/team/provision', requirePermission('manage_team'), async (req, re
             return res.status(400).json({ error: "Invalid role." });
         }
 
+        // Only the super admin may grant a founder role.
+        const founderError = founderRoleChangeError({
+            actorRole: req.user.role,
+            targetRole: null,
+            nextRole: role
+        });
+        if (founderError) return res.status(403).json({ error: founderError });
+
         const profile = buildTeamProfileData(req.body, { partial: false });
         if (profile.error) {
             return res.status(profile.status || 400).json({ error: profile.error });
@@ -480,6 +506,39 @@ app.patch('/api/team/:id', requirePermission('manage_team'), async (req, res) =>
             return res.status(400).json({ error: "Invalid role." });
         }
 
+        const existing = await prisma.user.findUnique({
+            where: { id },
+            select: { id: true, role: true, isActive: true }
+        });
+        if (!existing) return res.status(404).json({ error: "User not found." });
+
+        // Only the super admin may grant or remove a founder role.
+        const founderError = founderRoleChangeError({
+            actorRole: req.user.role,
+            targetRole: existing.role,
+            nextRole: role,
+            targetIsActive: existing.isActive,
+            nextIsActive: isActive
+        });
+        if (founderError) return res.status(403).json({ error: founderError });
+
+        // The last active super admin cannot be deactivated or demoted.
+        const removesLastSuperAdmin = existing.role === SUPER_ADMIN_ROLE && existing.isActive &&
+            (isActive === false || (role !== undefined && role !== SUPER_ADMIN_ROLE));
+        if (removesLastSuperAdmin) {
+            const otherActiveSuperAdmins = await prisma.user.count({
+                where: { role: SUPER_ADMIN_ROLE, isActive: true, id: { not: id } }
+            });
+            const lastError = lastSuperAdminError({
+                targetRole: existing.role,
+                targetIsActive: existing.isActive,
+                nextRole: role,
+                nextIsActive: isActive,
+                otherActiveSuperAdmins
+            });
+            if (lastError) return res.status(400).json({ error: lastError });
+        }
+
         const profile = buildTeamProfileData(req.body, { partial: true });
         if (profile.error) {
             return res.status(profile.status || 400).json({ error: profile.error });
@@ -522,6 +581,36 @@ app.delete('/api/team/:id', requirePermission('manage_team'), async (req, res) =
         const { id } = req.params;
         const protection = selfRemovalError(req.user.id, id);
         if (protection) return res.status(400).json({ error: protection });
+
+        const target = await prisma.user.findUnique({
+            where: { id },
+            select: { id: true, role: true, isActive: true }
+        });
+        if (!target) return res.status(404).json({ error: "User not found." });
+
+        // Deleting a founder account removes a founder role.
+        const founderError = founderRoleChangeError({
+            actorRole: req.user.role,
+            targetRole: target.role,
+            nextRole: null,
+            targetIsActive: target.isActive,
+            nextIsActive: false
+        });
+        if (founderError) return res.status(403).json({ error: founderError });
+
+        // The last active super admin cannot be deleted.
+        if (target.role === SUPER_ADMIN_ROLE && target.isActive) {
+            const otherActiveSuperAdmins = await prisma.user.count({
+                where: { role: SUPER_ADMIN_ROLE, isActive: true, id: { not: id } }
+            });
+            const lastError = lastSuperAdminError({
+                targetRole: target.role,
+                targetIsActive: target.isActive,
+                nextIsActive: false,
+                otherActiveSuperAdmins
+            });
+            if (lastError) return res.status(400).json({ error: lastError });
+        }
 
         await prisma.user.delete({ where: { id } });
         await writeAudit(prisma, {
