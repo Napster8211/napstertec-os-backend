@@ -25,6 +25,7 @@ const { preparePhotoDataUrl } = require('./lib/teamPhoto');
 const { permissionsFor, isValidRole } = require('./lib/roles');
 const { createAuth } = require('./lib/auth');
 const { createFinanceRouter } = require('./lib/financeRoutes');
+const { createOriginChecker, CORS_ORIGIN_DENIED } = require('./lib/cors');
 
 // --- PRISMA 7 CLOUD ADAPTER SETUP ---
 const { Pool } = require('pg');
@@ -193,17 +194,8 @@ const ensureLeadSchema = async () => {
 };
 
 // --- SYSTEM MIDDLEWARE ---
-const allowedOrigins = new Set([
-    'https://napstertecgroup.vercel.app',
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
-    ...(process.env.FRONTEND_ORIGIN || '').split(',').map(origin => origin.trim()).filter(Boolean)
-]);
 app.use(cors({
-    origin: (origin, callback) => {
-        if (!origin || allowedOrigins.has(origin)) return callback(null, true);
-        return callback(new Error('Origin not allowed by CORS'));
-    }
+    origin: createOriginChecker()
 }));
 // Client document uploads carry a base64 data URL (up to 5 MB decoded).
 app.use('/api/client/documents', express.json({ limit: '8mb' }));
@@ -1191,8 +1183,11 @@ app.use('/api', createFinanceRouter({
 }));
 
 // --- REQUEST ERROR HANDLING ---
-// Return JSON (not HTML) when a body exceeds its parser limit.
+// Return JSON (not HTML) for CORS rejections and parser limits.
 app.use((err, req, res, next) => {
+    if (err && (err.code === 'CORS_ORIGIN_DENIED' || err.message === CORS_ORIGIN_DENIED)) {
+        return res.status(403).json({ error: 'Origin not allowed by CORS.' });
+    }
     if (err && (err.type === 'entity.too.large' || err.status === 413)) {
         const message = req.path.startsWith('/api/team')
             ? 'Photo is too large. Maximum size is 2 MB.'
