@@ -1,6 +1,7 @@
 require('dotenv').config();
 const { PrismaClient } = require('@prisma/client');
 const bcrypt = require('bcryptjs');
+const { permissionsFor } = require('./lib/roles');
 
 // --- PRISMA 7 DRIVER ADAPTER ---
 const { Pool } = require('pg');
@@ -28,15 +29,7 @@ async function main() {
             passwordHash: hashedPassword,
             fullName: 'Napster',
             role: 'EXECUTIVE_TECHNICAL_DIRECTOR',
-            permissions: [
-                "manage_users",
-                "manage_projects",
-                "deploy_projects",
-                "manage_servers",
-                "access_security_logs",
-                "manage_leads",
-                "delete_leads"
-            ],
+            permissions: permissionsFor('EXECUTIVE_TECHNICAL_DIRECTOR'),
             isActive: true,
         },
     });
