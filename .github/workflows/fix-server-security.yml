@@ -1,0 +1,231 @@
+name: Apply server security wiring
+on:
+  push:
+    branches:
+      - security/login-limit-founder-protection
+    paths:
+      - .github/workflows/fix-server-security.yml
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: security/login-limit-founder-protection
+      - name: Wire login limit, founder guards and founder code tables in server.js
+        run: |
+          python3 - <<'EOF'
+          path = 'server.js'
+          text = open(path).read()
+
+          def replace_once(old, new, label):
+              global text
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit('%s: expected 1 match, got %d' % (label, count))
+              text = text.replace(old, new)
+
+          # 1. Imports.
+          replace_once(
+              "const { createAuth } = require('./lib/auth');\nconst { createFinanceRouter } = require('./lib/financeRoutes');",
+              "const { createAuth } = require('./lib/auth');\n"
+              "const { createAuthRouter } = require('./lib/loginRoutes');\n"
+              "const { createLoginThrottle } = require('./lib/loginThrottle');\n"
+              "const { createSecurityStore } = require('./lib/securityStore');\n"
+              "const { createTwoFactorService } = require('./lib/twoFactor');\n"
+              "const { createMailer } = require('./lib/mailer');\n"
+              "const {\n"
+              "    SUPER_ADMIN_ROLE,\n"
+              "    founderRoleChangeError,\n"
+              "    lastSuperAdminError\n"
+              "} = require('./lib/founderSecurity');\n"
+              "const { createFinanceRouter } = require('./lib/financeRoutes');",
+              'imports'
+          )
+
+          # 2. Login limit and founder code services.
+          replace_once(
+              "const { requireAuth, requirePermission, requireAnyPermission, requireClient } = createAuth(prisma, JWT_SECRET);",
+              "const { requireAuth, requirePermission, requireAnyPermission, requireClient } = createAuth(prisma, JWT_SECRET);\n\n"
+              "// Login attempt limit and founder sign-in codes, stored in PostgreSQL.\n"
+              "const securityStore = createSecurityStore(pool);\n"
+              "const loginThrottle = createLoginThrottle({ store: securityStore.throttle });\n"
+              "const mailer = createMailer(process.env);\n"
+              "// The founder email step is off unless it is switched on and email is set.\n"
+              "const twoFactor = createTwoFactorService({\n"
+              "    store: securityStore.challenges,\n"
+              "    mailer,\n"
+              "    enabled: process.env.FOUNDER_2FA_ENABLED === 'true'\n"
+              "});",
+              'services'
+          )
+
+          # 3. New tables in the startup schema bootstrap.
+          replace_once(
+              "                    FOREIGN KEY (\"projectId\") REFERENCES \"Project\"(\"id\") ON DELETE RESTRICT ON UPDATE CASCADE;\n"
+              "            END IF;\n"
+              "        END $$;\n"
+              "    `);\n"
+              "};",
+              "                    FOREIGN KEY (\"projectId\") REFERENCES \"Project\"(\"id\") ON DELETE RESTRICT ON UPDATE CASCADE;\n"
+              "            END IF;\n"
+              "        END $$;\n"
+              "    `);\n\n"
+              "    // Login attempt limit counters and founder sign-in codes.\n"
+              "    await pool.query(`\n"
+              "        CREATE TABLE IF NOT EXISTS \"LoginThrottle\" (\n"
+              "            \"key\" TEXT NOT NULL,\n"
+              "            \"failedCount\" INTEGER NOT NULL DEFAULT 0,\n"
+              "            \"windowStartedAt\" TIMESTAMP(3) NOT NULL,\n"
+              "            \"blockedUntil\" TIMESTAMP(3),\n"
+              "            CONSTRAINT \"LoginThrottle_pkey\" PRIMARY KEY (\"key\")\n"
+              "        );\n\n"
+              "        CREATE TABLE IF NOT EXISTS \"LoginChallenge\" (\n"
+              "            \"id\" TEXT NOT NULL,\n"
+              "            \"userId\" TEXT NOT NULL,\n"
+              "            \"email\" TEXT NOT NULL,\n"
+              "            \"codeHash\" TEXT NOT NULL,\n"
+              "            \"expiresAt\" TIMESTAMP(3) NOT NULL,\n"
+              "            \"attempts\" INTEGER NOT NULL DEFAULT 0,\n"
+              "            \"usedAt\" TIMESTAMP(3),\n"
+              "            \"createdAt\" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,\n"
+              "            CONSTRAINT \"LoginChallenge_pkey\" PRIMARY KEY (\"id\")\n"
+              "        );\n\n"
+              "        CREATE INDEX IF NOT EXISTS \"LoginChallenge_userId_idx\" ON \"LoginChallenge\"(\"userId\");\n"
+              "    `);\n"
+              "};",
+              'tables'
+          )
+
+          # 4. Replace the inline login route with the guarded auth router.
+          start = text.index("app.post('/api/auth/login'")
+          end = text.index("app.get('/api/auth/me'")
+          text = text[:start] + (
+              "app.use('/api/auth', createAuthRouter({\n"
+              "    prisma,\n"
+              "    jwtSecret: JWT_SECRET,\n"
+              "    throttle: loginThrottle,\n"
+              "    twoFactor,\n"
+              "    writeAudit\n"
+              "}));\n\n"
+          ) + text[end:]
+
+          # 5. Provision: only the super admin may grant a founder role.
+          replace_once(
+              "        if (!isValidRole(role)) {\n"
+              "            return res.status(400).json({ error: \"Invalid role.\" });\n"
+              "        }\n\n"
+              "        const profile = buildTeamProfileData(req.body, { partial: false });",
+              "        if (!isValidRole(role)) {\n"
+              "            return res.status(400).json({ error: \"Invalid role.\" });\n"
+              "        }\n\n"
+              "        // Only the super admin may grant a founder role.\n"
+              "        const founderError = founderRoleChangeError({\n"
+              "            actorRole: req.user.role,\n"
+              "            targetRole: null,\n"
+              "            nextRole: role\n"
+              "        });\n"
+              "        if (founderError) return res.status(403).json({ error: founderError });\n\n"
+              "        const profile = buildTeamProfileData(req.body, { partial: false });",
+              'provision'
+          )
+
+          # 6. Patch: founder role changes and last super admin protection.
+          replace_once(
+              "        if (role !== undefined && !isValidRole(role)) {\n"
+              "            return res.status(400).json({ error: \"Invalid role.\" });\n"
+              "        }\n\n"
+              "        const profile = buildTeamProfileData(req.body, { partial: true });",
+              "        if (role !== undefined && !isValidRole(role)) {\n"
+              "            return res.status(400).json({ error: \"Invalid role.\" });\n"
+              "        }\n\n"
+              "        const existing = await prisma.user.findUnique({\n"
+              "            where: { id },\n"
+              "            select: { id: true, role: true, isActive: true }\n"
+              "        });\n"
+              "        if (!existing) return res.status(404).json({ error: \"User not found.\" });\n\n"
+              "        // Only the super admin may grant or remove a founder role.\n"
+              "        const founderError = founderRoleChangeError({\n"
+              "            actorRole: req.user.role,\n"
+              "            targetRole: existing.role,\n"
+              "            nextRole: role,\n"
+              "            targetIsActive: existing.isActive,\n"
+              "            nextIsActive: isActive\n"
+              "        });\n"
+              "        if (founderError) return res.status(403).json({ error: founderError });\n\n"
+              "        // The last active super admin cannot be deactivated or demoted.\n"
+              "        const removesLastSuperAdmin = existing.role === SUPER_ADMIN_ROLE && existing.isActive &&\n"
+              "            (isActive === false || (role !== undefined && role !== SUPER_ADMIN_ROLE));\n"
+              "        if (removesLastSuperAdmin) {\n"
+              "            const otherActiveSuperAdmins = await prisma.user.count({\n"
+              "                where: { role: SUPER_ADMIN_ROLE, isActive: true, id: { not: id } }\n"
+              "            });\n"
+              "            const lastError = lastSuperAdminError({\n"
+              "                targetRole: existing.role,\n"
+              "                targetIsActive: existing.isActive,\n"
+              "                nextRole: role,\n"
+              "                nextIsActive: isActive,\n"
+              "                otherActiveSuperAdmins\n"
+              "            });\n"
+              "            if (lastError) return res.status(400).json({ error: lastError });\n"
+              "        }\n\n"
+              "        const profile = buildTeamProfileData(req.body, { partial: true });",
+              'patch'
+          )
+
+          # 7. Delete: founder account deletion and last super admin protection.
+          replace_once(
+              "        const { id } = req.params;\n"
+              "        const protection = selfRemovalError(req.user.id, id);\n"
+              "        if (protection) return res.status(400).json({ error: protection });\n\n"
+              "        await prisma.user.delete({ where: { id } });",
+              "        const { id } = req.params;\n"
+              "        const protection = selfRemovalError(req.user.id, id);\n"
+              "        if (protection) return res.status(400).json({ error: protection });\n\n"
+              "        const target = await prisma.user.findUnique({\n"
+              "            where: { id },\n"
+              "            select: { id: true, role: true, isActive: true }\n"
+              "        });\n"
+              "        if (!target) return res.status(404).json({ error: \"User not found.\" });\n\n"
+              "        // Deleting a founder account removes a founder role.\n"
+              "        const founderError = founderRoleChangeError({\n"
+              "            actorRole: req.user.role,\n"
+              "            targetRole: target.role,\n"
+              "            nextRole: null,\n"
+              "            targetIsActive: target.isActive,\n"
+              "            nextIsActive: false\n"
+              "        });\n"
+              "        if (founderError) return res.status(403).json({ error: founderError });\n\n"
+              "        // The last active super admin cannot be deleted.\n"
+              "        if (target.role === SUPER_ADMIN_ROLE && target.isActive) {\n"
+              "            const otherActiveSuperAdmins = await prisma.user.count({\n"
+              "                where: { role: SUPER_ADMIN_ROLE, isActive: true, id: { not: id } }\n"
+              "            });\n"
+              "            const lastError = lastSuperAdminError({\n"
+              "                targetRole: target.role,\n"
+              "                targetIsActive: target.isActive,\n"
+              "                nextIsActive: false,\n"
+              "                otherActiveSuperAdmins\n"
+              "            });\n"
+              "            if (lastError) return res.status(400).json({ error: lastError });\n"
+              "        }\n\n"
+              "        await prisma.user.delete({ where: { id } });",
+              'delete'
+          )
+
+          open(path, 'w').write(text)
+          print('server.js patched')
+          EOF
+      - name: Commit and push
+        run: |
+          git config user.name "Freebuff"
+          git config user.email "cloud@freebuff.local"
+          git add server.js
+          if git diff --cached --quiet; then
+            echo "no changes to commit"
+            exit 0
+          fi
+          git commit -m "Apply login limit, founder guards and founder code tables in server.js"
+          git push origin HEAD:security/login-limit-founder-protection
