@@ -687,7 +687,7 @@ test('migration, schema and boot SQL add the Contract model and keep the client 
   assert.ok(migration.includes('CREATE TYPE "ContractStatus" AS ENUM'));
   assert.ok(migration.includes('CREATE TABLE "Contract"'));
   assert.ok(migration.includes('"Contract_contractNumber_key"'));
-  assert.ok(migration.includes('"Contract_contractId_fkey"') || migration.includes('FOREIGN KEY ("projectId") REFERENCES "Project"("id")'));
+  assert.ok(migration.includes('FOREIGN KEY ("projectId") REFERENCES "Project"("id")'));
 
   assert.ok(server.includes('CREATE TABLE IF NOT EXISTS "Contract"'));
   assert.ok(server.includes('CREATE UNIQUE INDEX IF NOT EXISTS "Contract_contractNumber_key"'));
