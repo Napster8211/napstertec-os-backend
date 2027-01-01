@@ -337,3 +337,25 @@ model PortfolioItem {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
+
+// Login attempt limit counters, keyed by "email:<address>" or "ip:<address>".
+model LoginThrottle {
+  key             String    @id
+  failedCount     Int       @default(0)
+  windowStartedAt DateTime
+  blockedUntil    DateTime?
+}
+
+// Founder sign-in codes. The code is stored as a hash and works once.
+model LoginChallenge {
+  id        String    @id @default(uuid())
+  userId    String
+  email     String
+  codeHash  String
+  expiresAt DateTime
+  attempts  Int       @default(0)
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+}
