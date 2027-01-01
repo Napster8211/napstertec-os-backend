@@ -225,7 +225,7 @@ test('lead list allows view_analytics roles while lead writes stay on manage_lea
   assert.equal(await canUse('CLIENT', writePermissions, false), true);
 });
 
-test('communication routes use the new permission and project create/update stay on manage_projects', async () => {
+test('communication routes use the new permission and project create/update stay on manage_projects', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
