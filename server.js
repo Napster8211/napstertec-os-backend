@@ -21,6 +21,7 @@ const {
     parseDataUrl,
     isHttpUrl
 } = require('./lib/clientPortal');
+const { preparePhotoDataUrl } = require('./lib/teamPhoto');
 const { permissionsFor, isValidRole } = require('./lib/roles');
 const { createAuth } = require('./lib/auth');
 const { createFinanceRouter } = require('./lib/financeRoutes');
@@ -432,6 +433,12 @@ app.post('/api/team/provision', requirePermission('manage_team'), async (req, re
         const existingUser = await prisma.user.findUnique({ where: { email } });
         if (existingUser) return res.status(400).json({ error: "Email already registered in system." });
 
+        if (typeof profile.data.photoData === 'string') {
+            const photo = await preparePhotoDataUrl(profile.data.photoData);
+            if (photo.error) return res.status(photo.status || 400).json({ error: photo.error });
+            profile.data.photoData = photo.dataUrl;
+        }
+
         const salt = await bcrypt.genSalt(10);
         const passwordHash = await bcrypt.hash(password, salt);
 
@@ -477,6 +484,12 @@ app.patch('/api/team/:id', requirePermission('manage_team'), async (req, res) =>
         const profile = buildTeamProfileData(req.body, { partial: true });
         if (profile.error) {
             return res.status(profile.status || 400).json({ error: profile.error });
+        }
+
+        if (typeof profile.data.photoData === 'string') {
+            const photo = await preparePhotoDataUrl(profile.data.photoData);
+            if (photo.error) return res.status(photo.status || 400).json({ error: photo.error });
+            profile.data.photoData = photo.dataUrl;
         }
 
         const updatedUser = await prisma.user.update({
