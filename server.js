@@ -24,11 +24,14 @@ const {
 const { preparePhotoDataUrl } = require('./lib/teamPhoto');
 const { permissionsFor, isValidRole } = require('./lib/roles');
 const { createAuth } = require('./lib/auth');
-const { createAuthRouter } = require('./lib/loginRoutes');
+const { createAuthRouter, clientIp } = require('./lib/loginRoutes');
 const { createLoginThrottle } = require('./lib/loginThrottle');
 const { createSecurityStore } = require('./lib/securityStore');
 const { createTwoFactorService } = require('./lib/twoFactor');
 const { createMailer } = require('./lib/mailer');
+const { createContactThrottle } = require('./lib/contactThrottle');
+const { createLoginAlert } = require('./lib/loginAlert');
+const { notifyPasswordSet } = require('./lib/passwordNotice');
 const {
     SUPER_ADMIN_ROLE,
     founderRoleChangeError,
@@ -37,6 +40,7 @@ const {
 const { createFinanceRouter } = require('./lib/financeRoutes');
 const { createOriginChecker, CORS_ORIGIN_DENIED } = require('./lib/cors');
 const {
+    canCreateTicket,
     canDownloadDocument,
     findPublicTeamPhoto,
     ticketInclude,
@@ -255,7 +259,13 @@ const { requireAuth, requirePermission, requireAnyPermission, requireClient } = 
 // Login attempt limit and founder sign-in codes, stored in PostgreSQL.
 const securityStore = createSecurityStore(pool);
 const loginThrottle = createLoginThrottle({ store: securityStore.throttle });
+const contactThrottle = createContactThrottle({ store: securityStore.contact });
 const mailer = createMailer(process.env);
+const loginAlert = createLoginAlert({
+    store: securityStore.throttle,
+    mailer,
+    founderEmail: process.env.FOUNDER_ALERT_EMAIL || 'hello@napstertec.com'
+});
 // The founder email step is off unless it is switched on and email is set.
 const twoFactor = createTwoFactorService({
     store: securityStore.challenges,
@@ -316,15 +326,13 @@ app.delete('/api/portfolio/:id', director, run(async (req, res) => {
 }));
 
 // --- PUBLIC ENQUIRIES (saved as CRM leads) ---
-const hits = new Map();
 app.post('/api/contact', run(async (req, res) => {
     const { name, company, email, phone, projectType, preferredContact, budgetRange, timeline, message } = normalizeContactPayload(req.body);
     const validationError = validateContactPayload({ name, email, projectType, message });
     if (validationError) return res.status(400).json({ error: validationError });
-    // Keyed by email: behind the Vercel rewrite, visitor IPs are not reliable
-    const recent = (hits.get(email) || []).filter(t => Date.now() - t < 3600000);
-    if (recent.length >= 3) return res.status(429).json({ error: 'Too many messages. Try again later.' });
-    hits.set(email, [...recent, Date.now()]);
+    // Three messages per hour for one email address or one IP address.
+    const limit = await contactThrottle.check(email, clientIp(req));
+    if (limit.limited) return res.status(429).json({ error: 'Too many messages. Try again later.' });
     const lead = await prisma.lead.create({
         data: {
             companyName: company || name,
@@ -359,6 +367,7 @@ app.use('/api/auth', createAuthRouter({
     jwtSecret: JWT_SECRET,
     throttle: loginThrottle,
     twoFactor,
+    loginAlert,
     writeAudit
 }));
 
@@ -483,6 +492,15 @@ app.post('/api/team/provision', requirePermission('manage_team'), async (req, re
             action: 'TEAM_PROVISIONED',
             userId: req.user.id,
             metadata: { targetUserId: newUser.id, role: newUser.role }
+        });
+        // Best effort: never awaited, so email cannot block or fail the request.
+        notifyPasswordSet({
+            mailer,
+            prisma,
+            writeAudit,
+            actorId: req.user.id,
+            targetUser: newUser,
+            mode: 'PROVISION'
         });
         const { photoData, ...safeUser } = newUser;
         res.json({ success: true, user: toTeamMember(safeUser, Boolean(photoData)) });
@@ -1019,7 +1037,16 @@ app.post('/api/projects/:id/messages', requirePermission('manage_client_communic
 // --- MODULE 6: SUPPORT MATRIX (TICKETING) ---
 // ==========================================
 
-app.post('/api/client/tickets', requireAuth, async (req, res) => {
+// A client may create a ticket, and staff need manage_support.
+const ticketCreator = [
+    requireAuth,
+    (req, res, next) => {
+        if (canCreateTicket(req.user && req.user.role)) return next();
+        return res.status(403).json({ error: 'Insufficient clearance.' });
+    }
+];
+
+app.post('/api/client/tickets', ticketCreator, async (req, res) => {
     try {
         const user = req.user;
 
@@ -1032,8 +1059,10 @@ app.post('/api/client/tickets', requireAuth, async (req, res) => {
             if (!project) return res.status(400).json({ error: "No project is linked to this client account." });
             if (projectId && projectId !== project.id) return res.status(403).json({ error: "You can only create tickets on your own project." });
             projectId = project.id;
-        } else if (!projectId) {
-            return res.status(400).json({ error: "Missing required ticket data." });
+        } else {
+            if (!projectId) return res.status(400).json({ error: "Missing required ticket data." });
+            const project = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } });
+            if (!project) return res.status(404).json({ error: "Project not found." });
         }
 
         const newTicket = await prisma.ticket.create({
@@ -1237,31 +1266,6 @@ app.get('/api/clients', requirePermission('manage_clients'), async (req, res) =>
     } catch (err) {
         console.error("[BACKEND] ❌ API Client Fetch Error:", err.message);
         res.status(500).json({ error: "Internal Server Error while fetching clients via API route." });
-    }
-});
-
-// Direct route fallback to catch the specific interceptor call
-app.get('/clients', requirePermission('manage_clients'), async (req, res) => {
-    try {
-        // FIX: Query the User model for the 'CLIENT' role
-        const clients = await prisma.user.findMany({
-            where: { role: 'CLIENT' },
-            orderBy: { createdAt: 'desc' },
-            select: { 
-                id: true, 
-                fullName: true, 
-                email: true, 
-                role: true, 
-                isActive: true, 
-                createdAt: true,
-                profileImage: true
-            }
-        });
-        
-        res.json({ success: true, clients: clients || [] }); 
-    } catch (err) {
-        console.error("[BACKEND] ❌ Base Client Fetch Error:", err.message);
-        res.status(500).json({ error: "Internal Server Error while fetching clients on base route." });
     }
 });
 

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
+  canCreateTicket,
   canDownloadDocument,
   publicTeamPhotoWhere,
   findPublicTeamPhoto,
@@ -91,4 +92,27 @@ test('server.js wires the fixes and the noindex header', () => {
   assert.ok(server.includes('canDownloadDocument(req.user, document, clientProject)'));
   assert.ok(server.includes('findPublicTeamPhoto(prisma, req.params.id)'));
   assert.ok(server.includes('include: clientTicketInclude'));
+});
+
+test('ticket creation allows clients and staff with manage_support only', () => {
+  assert.equal(canCreateTicket('CLIENT'), true);
+  for (const role of ['FOUNDER_CEO', 'FOUNDER_CTO', 'FOUNDER_COO', 'FOUNDER_CCO', 'EXECUTIVE_TECHNICAL_DIRECTOR', 'BUSINESS_DEVELOPMENT']) {
+    assert.equal(canCreateTicket(role), true, `${role} has manage_support`);
+  }
+  for (const role of ['FOUNDER_CFO', 'ENGINEER', 'MARKETING', 'UNKNOWN', undefined, null]) {
+    assert.equal(canCreateTicket(role), false, `${role} may not create tickets`);
+  }
+});
+
+test('server.js wires ticket auth, project existence, password notice, login alert and no duplicate route', () => {
+  const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
+
+  assert.ok(server.includes("app.post('/api/client/tickets', ticketCreator, async (req, res) => {"));
+  assert.ok(server.includes('canCreateTicket(req.user && req.user.role)'));
+  assert.ok(server.includes("if (!project) return res.status(404).json({ error: \"Project not found.\" });"));
+  assert.ok(server.includes('notifyPasswordSet({'));
+  assert.ok(server.includes('createLoginAlert({'));
+  assert.equal(server.includes("app.get('/clients'"), false);
+  assert.ok(server.includes("app.get('/api/clients', requirePermission('manage_clients')"));
+  assert.equal(/middleware\/authorize|security\/rbacMatrix/.test(server), false);
 });

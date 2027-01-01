@@ -68,13 +68,60 @@ test('rejects document uploads with missing fields or bad data URL', () => {
 });
 
 test('allows a document at the 5 MB limit and rejects anything larger with 413', () => {
-  const atLimit = 'data:application/octet-stream;base64,' + Buffer.alloc(MAX_DOCUMENT_BYTES, 1).toString('base64');
-  assert.equal(validateDocumentUpload({ fileName: 'big.bin', fileType: 'BIN', dataUrl: atLimit }).error, undefined);
+  const pdfAtLimit = Buffer.alloc(MAX_DOCUMENT_BYTES, 0x41);
+  pdfAtLimit.write('%PDF-1.7', 0, 'latin1');
+  const atLimit = 'data:application/pdf;base64,' + pdfAtLimit.toString('base64');
+  assert.equal(validateDocumentUpload({ fileName: 'big.pdf', fileType: 'PDF', dataUrl: atLimit }).error, undefined);
 
-  const tooLarge = 'data:application/octet-stream;base64,' + Buffer.alloc(MAX_DOCUMENT_BYTES + 1, 1).toString('base64');
-  const result = validateDocumentUpload({ fileName: 'big.bin', fileType: 'BIN', dataUrl: tooLarge });
+  const pdfTooLarge = Buffer.alloc(MAX_DOCUMENT_BYTES + 1, 0x41);
+  pdfTooLarge.write('%PDF-1.7', 0, 'latin1');
+  const tooLarge = 'data:application/pdf;base64,' + pdfTooLarge.toString('base64');
+  const result = validateDocumentUpload({ fileName: 'big.pdf', fileType: 'PDF', dataUrl: tooLarge });
   assert.equal(result.status, 413);
   assert.equal(result.error, 'File is too large. Maximum size is 5 MB.');
+});
+
+test('accepts only allowed document types with matching magic bytes', () => {
+  const cases = [
+    ['PDF', 'spec.pdf', 'application/pdf', Buffer.from('%PDF-1.7 test')],
+    ['image/jpeg', 'photo.jpg', 'image/jpeg', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])],
+    ['PNG', 'photo.png', 'image/png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])],
+    ['image/webp', 'photo.webp', 'image/webp', Buffer.from('RIFF\x10\x00\x00\x00WEBP', 'latin1')],
+    ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'doc.docx', 'application/octet-stream', Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00])],
+    ['XLSX', 'sheet.xlsx', 'application/octet-stream', Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00])],
+    ['TXT', 'notes.txt', 'text/plain', Buffer.from('hello world')],
+    ['ZIP', 'archive.zip', 'application/zip', Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00])]
+  ];
+
+  for (const [fileType, fileName, mime, bytes] of cases) {
+    const dataUrl = `data:${mime};base64,${bytes.toString('base64')}`;
+    const result = validateDocumentUpload({ fileName, fileType, dataUrl });
+    assert.equal(result.error, undefined, `${fileType} should be accepted`);
+  }
+});
+
+test('rejects unsupported document types and content that does not match the declared type', () => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  const pngDataUrl = `data:image/png;base64,${pngBytes.toString('base64')}`;
+
+  const mismatch = validateDocumentUpload({ fileName: 'fake.pdf', fileType: 'PDF', dataUrl: pngDataUrl });
+  assert.equal(mismatch.error, 'File content does not match its declared type.');
+
+  const exeBytes = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03]);
+  const unsupported = validateDocumentUpload({
+    fileName: 'tool.exe',
+    fileType: 'application/x-msdownload',
+    dataUrl: `data:application/x-msdownload;base64,${exeBytes.toString('base64')}`
+  });
+  assert.match(unsupported.error, /Unsupported file type/);
+
+  const htmlBytes = Buffer.from('<html><script>alert(1)</script></html>');
+  const disguised = validateDocumentUpload({
+    fileName: 'page.pdf',
+    fileType: 'PDF',
+    dataUrl: `data:application/pdf;base64,${htmlBytes.toString('base64')}`
+  });
+  assert.equal(disguised.error, 'File content does not match its declared type.');
 });
 
 test('parseDataUrl decodes stored bytes and mime type', () => {
