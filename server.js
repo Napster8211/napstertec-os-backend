@@ -26,6 +26,12 @@ const { permissionsFor, isValidRole } = require('./lib/roles');
 const { createAuth } = require('./lib/auth');
 const { createFinanceRouter } = require('./lib/financeRoutes');
 const { createOriginChecker, CORS_ORIGIN_DENIED } = require('./lib/cors');
+const {
+    canDownloadDocument,
+    findPublicTeamPhoto,
+    ticketInclude,
+    clientTicketInclude
+} = require('./lib/accessControl');
 
 // --- PRISMA 7 CLOUD ADAPTER SETUP ---
 const { Pool } = require('pg');
@@ -197,6 +203,10 @@ const ensureLeadSchema = async () => {
 app.use(cors({
     origin: createOriginChecker()
 }));
+app.use('/api', (req, res, next) => {
+    res.set('X-Robots-Tag', 'noindex');
+    next();
+});
 // Client document uploads carry a base64 data URL (up to 5 MB decoded).
 app.use('/api/client/documents', express.json({ limit: '8mb' }));
 // Team profile photos carry a base64 data URL (up to 2 MB decoded).
@@ -371,10 +381,7 @@ app.get('/api/public/team', async (req, res) => {
 
 app.get('/api/public/team/:id/photo', async (req, res) => {
     try {
-        const user = await prisma.user.findUnique({
-            where: { id: req.params.id },
-            select: { photoData: true }
-        });
+        const user = await findPublicTeamPhoto(prisma, req.params.id);
         const photo = user ? decodePhotoDataUrl(user.photoData) : null;
         if (!photo) return res.status(404).json({ error: "Photo not found." });
 
@@ -869,6 +876,11 @@ app.get('/api/documents/:id/download', requireAuth, run(async (req, res) => {
     const document = await prisma.document.findUnique({ where: { id: req.params.id } });
     if (!document) return res.status(404).json({ error: 'Document not found.' });
 
+    const clientProject = req.user.role === 'CLIENT' ? await findClientProject(req.user) : null;
+    if (!canDownloadDocument(req.user, document, clientProject)) {
+        return res.status(403).json({ error: 'You do not have access to this document.' });
+    }
+
     if (isHttpUrl(document.fileUrl)) return res.redirect(document.fileUrl);
 
     const parsed = parseDataUrl(document.fileUrl);
@@ -955,21 +967,13 @@ app.post('/api/client/tickets', requireAuth, async (req, res) => {
     }
 });
 
-const ticketInclude = {
-    client: { select: { fullName: true, email: true } },
-    project: { select: { title: true } },
-    messages: {
-        orderBy: { createdAt: 'asc' },
-        include: { sender: { select: { fullName: true, role: true } } }
-    }
-};
 const supportRole = requirePermission('manage_support');
 
 app.get('/api/client/tickets', requireClient, run(async (req, res) => {
     const tickets = await prisma.ticket.findMany({
         where: { clientId: req.user.id },
         orderBy: { createdAt: 'desc' },
-        include: ticketInclude
+        include: clientTicketInclude
     });
     res.json({ success: true, tickets });
 }));
