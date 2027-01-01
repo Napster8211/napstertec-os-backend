@@ -152,3 +152,28 @@ test('self-removal protection applies to every role, including founders', () => 
     assert.equal(selfRemovalError(actorId, 'another-user-id'), null);
   }
 });
+
+test('seed.js uses the shared role permissions instead of stale hardcoded names', () => {
+  const seed = fs.readFileSync(path.join(root, 'seed.js'), 'utf8');
+  assert.ok(seed.includes("permissionsFor('EXECUTIVE_TECHNICAL_DIRECTOR')"));
+  for (const stale of ['manage_users', 'deploy_projects', 'manage_servers', 'access_security_logs']) {
+    assert.equal(seed.includes(stale), false, `seed.js still mentions ${stale}`);
+  }
+  assert.deepEqual(permissionsFor('EXECUTIVE_TECHNICAL_DIRECTOR'), [...ALL_STAFF_PERMISSIONS]);
+});
+
+test('dead permission files are deleted and nothing imports them', () => {
+  assert.equal(fs.existsSync(path.join(root, 'middleware/authorize.js')), false);
+  assert.equal(fs.existsSync(path.join(root, 'security/rbacMatrix.js')), false);
+  const importPattern = /require\(\s*['"][^'"]*(?:middleware\/authorize|security\/rbacMatrix)/;
+  for (const dir of ['lib', 'test']) {
+    for (const file of fs.readdirSync(path.join(root, dir))) {
+      const text = fs.readFileSync(path.join(root, dir, file), 'utf8');
+      assert.equal(importPattern.test(text), false, `${dir}/${file} imports deleted code`);
+    }
+  }
+  const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
+  assert.equal(importPattern.test(server), false);
+  const seed = fs.readFileSync(path.join(root, 'seed.js'), 'utf8');
+  assert.equal(importPattern.test(seed), false);
+});

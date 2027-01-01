@@ -1,6 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { normalizeContactPayload, validateContactPayload } = require('../lib/contactLead');
+const { createContactThrottle, MAX_PER_WINDOW, WINDOW_MS } = require('../lib/contactThrottle');
 
 test('normalizes a valid contact inquiry', () => {
   const payload = normalizeContactPayload({
@@ -47,4 +50,51 @@ test('applies professional defaults for optional qualification fields', () => {
   assert.equal(payload.preferredContact, 'Email');
   assert.equal(payload.budgetRange, 'Not sure yet');
   assert.equal(payload.timeline, 'Exploring options');
+});
+
+function memoryStore() {
+  const rows = new Map();
+  return {
+    rows,
+    async get(key) { return rows.get(key) || null; },
+    async set(key, state) { rows.set(key, { ...state }); },
+    async clear(key) { rows.delete(key); }
+  };
+}
+
+test('contact throttle allows 3 messages per hour for one email address', async () => {
+  let clock = new Date('2027-01-01T10:00:00.000Z').getTime();
+  const store = memoryStore();
+  const throttle = createContactThrottle({ store, now: () => new Date(clock) });
+
+  for (let i = 0; i < MAX_PER_WINDOW; i += 1) {
+    assert.equal((await throttle.check('a@example.com', `10.0.0.${i + 1}`)).limited, false);
+  }
+  assert.equal((await throttle.check('a@example.com', '10.0.0.99')).limited, true);
+  // Another email from a new IP is still allowed.
+  assert.equal((await throttle.check('b@example.com', '10.0.1.1')).limited, false);
+
+  // The count is cleared after the one hour window.
+  clock += WINDOW_MS + 1000;
+  assert.equal((await throttle.check('a@example.com', '10.0.0.100')).limited, false);
+  assert.ok(store.rows.has('email:a@example.com'));
+});
+
+test('contact throttle also limits by IP address across different emails', async () => {
+  const store = memoryStore();
+  const throttle = createContactThrottle({ store });
+
+  for (let i = 0; i < MAX_PER_WINDOW; i += 1) {
+    assert.equal((await throttle.check(`user${i}@example.com`, '203.0.113.5')).limited, false);
+  }
+  assert.equal((await throttle.check('another@example.com', '203.0.113.5')).limited, true);
+  assert.equal((await throttle.check('another@example.com', '203.0.113.6')).limited, false);
+  assert.ok(store.rows.has('ip:203.0.113.5'));
+});
+
+test('server.js uses the PostgreSQL contact store and the clientIp key', () => {
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.ok(server.includes('createContactThrottle({ store: securityStore.contact })'));
+  assert.ok(server.includes('contactThrottle.check(email, clientIp(req))'));
+  assert.equal(/const hits = new Map\(\)/.test(server), false);
 });
