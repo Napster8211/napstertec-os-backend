@@ -38,6 +38,7 @@ const {
     lastSuperAdminError
 } = require('./lib/founderSecurity');
 const { createFinanceRouter } = require('./lib/financeRoutes');
+const { createProjectAdminHandlers } = require('./lib/projectAdminHandlers');
 const { createOriginChecker, CORS_ORIGIN_DENIED } = require('./lib/cors');
 const {
     canCreateTicket,
@@ -764,8 +765,8 @@ app.get('/api/audit', requirePermission('view_audit'), async (req, res) => {
         });
         res.json({ success: true, logs });
     } catch (err) {
-        console.error('[BACKEND] ❌ Audit Ledger Error:', err.message);
-        res.status(500).json({ error: 'Failed to retrieve audit logs.' });
+        console.error("[BACKEND] ❌ Audit Ledger Error:", err.message);
+        res.status(500).json({ error: "Failed to retrieve audit logs." });
     }
 });
 
@@ -789,6 +790,10 @@ app.get('/api/projects', requireAnyPermission(['manage_projects', 'manage_client
     }
 });
 
+const projectAdmin = createProjectAdminHandlers({ prisma, writeAudit });
+
+app.get('/api/projects/:id', requireAnyPermission(['manage_projects', 'manage_client_communication']), projectAdmin.getProject);
+
 app.post('/api/projects', requirePermission('manage_projects'), async (req, res) => {
     try {
         const { title, description, leadId, deadline, teamIds, progress } = req.body;
@@ -810,21 +815,13 @@ app.post('/api/projects', requirePermission('manage_projects'), async (req, res)
     }
 });
 
-app.patch('/api/projects/:id', requirePermission('manage_projects'), async (req, res) => {
-    try {
-        const { id } = req.params;
-        const { status, repoUrl, deploymentUrl, progress } = req.body;
+app.patch('/api/projects/:id', requirePermission('manage_projects'), projectAdmin.updateProject);
 
-        const updatedProject = await prisma.project.update({
-            where: { id },
-            data: { status, repoUrl, deploymentUrl, progress }
-        });
-        res.json({ success: true, project: updatedProject });
-    } catch (err) {
-        console.error("[BACKEND] ❌ Project Update Error:", err.message);
-        res.status(500).json({ error: "Failed to update project data." });
-    }
-});
+// --- PROJECT MILESTONES & ACTIVITIES ---
+app.post('/api/projects/:id/milestones', requirePermission('manage_projects'), projectAdmin.createMilestone);
+app.patch('/api/milestones/:id', requirePermission('manage_projects'), projectAdmin.updateMilestone);
+app.delete('/api/milestones/:id', requirePermission('manage_projects'), projectAdmin.deleteMilestone);
+app.post('/api/projects/:id/activities', requirePermission('manage_projects'), projectAdmin.createActivity);
 
 // ==========================================
 // --- MODULE 5: SECURE CLIENT PORTAL ---
